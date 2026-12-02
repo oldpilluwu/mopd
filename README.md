@@ -4,7 +4,7 @@ The main question is whether training with one randomly selected teacher per ans
 
 ## 1. Clone the project on the cluster
 
-Open a Bash shell on your Linux cluster. Use a single node with eight H200s for training.
+Select the image `yottalabsai/pytorch:2.9.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04` on a single node with eight H200s. Open a Bash shell **inside the container** and run the commands below.
 
 ```bash
 git clone --branch master https://github.com/oldpilluwu/mopd.git ~/mopd
@@ -13,20 +13,13 @@ cd ~/mopd
 
 If you already cloned the project, open the checkout and run `git pull --ff-only` on `master`. Run the remaining commands from the project directory.
 
-## 2. Create the Python environment
+## 2. Install the project dependencies
 
-This example uses Python 3.12 and a CUDA 12.8 build of PyTorch. If your cluster requires another CUDA build, use the matching PyTorch 2.10.0 wheel. [Official PyTorch install commands](https://pytorch.org/get-started/previous-versions/#v2100)
+Use the container’s Python 3.11 environment. Its PyTorch 2.9.0 build already satisfies the project requirements.
 
 ```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install -r requirements.txt
-python -c "import torch; print('Visible GPUs:', torch.cuda.device_count())"
 ```
-
-On the training node the last command should print `Visible GPUs: 8`. In each new shell, return to the project directory and run `source .venv/bin/activate`.
 
 ## 3. Download the data and reward functions
 
