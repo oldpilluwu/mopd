@@ -2,24 +2,22 @@
 
 The main question is whether training with one randomly selected teacher per answer (B) matches training with both teachers (C) as the batch grows. One command trains the accuracy teacher, then the format teacher, then nine independent students. Each job uses all eight GPUs.
 
-## 1. Put the project on the GPU host
+## 1. Clone the project on the cluster
 
-If the project is already on your cluster, open its directory and go to step 2. To copy it from this Windows workspace, run the following in **PowerShell**. Replace `YOUR_USER@YOUR_HOST` with your SSH destination.
+Open a Bash shell on your Linux cluster. Use a single node with eight H200s for training.
 
-```powershell
-cd C:\Users\fawwa\projects\mopd
-ssh YOUR_USER@YOUR_HOST "mkdir -p ~/mopd"
-scp -r suite.py train.py trainer.py rlla.py tracking.py report.py requirements.txt README.md vendor YOUR_USER@YOUR_HOST:~/mopd/
+```bash
+git clone --branch master https://github.com/oldpilluwu/mopd.git ~/mopd
+cd ~/mopd
 ```
 
-Run the remaining commands in **Bash on Linux**. For training, use a single node with eight H200s allocated to your session. The examples assume the project is in `~/mopd`.
+If you already cloned the project, open the checkout and run `git pull --ff-only` on `master`. Run the remaining commands from the project directory.
 
 ## 2. Create the Python environment
 
 This example uses Python 3.12 and a CUDA 12.8 build of PyTorch. If your cluster requires another CUDA build, use the matching PyTorch 2.10.0 wheel. [Official PyTorch install commands](https://pytorch.org/get-started/previous-versions/#v2100)
 
 ```bash
-cd ~/mopd
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
