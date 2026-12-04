@@ -4,22 +4,24 @@ The main question is whether training with one randomly selected teacher per ans
 
 ## 1. Clone the project on the cluster
 
-Select the image `yottalabsai/pytorch:2.9.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04` on a single node with eight H200s. Open a Bash shell **inside the container** and run the commands below.
+Select the image `yottalabsai/pytorch:2.9.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04` on a single node with eight H200s. Open a Bash shell **inside the container**, go to the folder where you want the project, and run:
 
 ```bash
-git clone --branch master https://github.com/oldpilluwu/mopd.git ~/mopd
-cd ~/mopd
+git clone --branch master https://github.com/oldpilluwu/mopd.git
+cd mopd
 ```
 
-If you already cloned the project, open the checkout and run `git pull --ff-only` on `master`. Run the remaining commands from the project directory.
+This creates a `mopd` folder inside your current folder. Run all remaining commands from there. If you already cloned it, run `git pull --ff-only` inside it instead.
 
-## 2. Install the project dependencies
-
-Use the container’s Python 3.11 environment. Its PyTorch 2.9.0 build already satisfies the project requirements.
+## 2. Create a Python environment
 
 ```bash
-python -m pip install -r requirements.txt
+python -m venv --system-site-packages .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
+
+`--system-site-packages` lets the environment reuse the container’s PyTorch 2.9.0, so it is not downloaded again. Run `source .venv/bin/activate` again in every new shell or tmux window before using the project. If `python -m venv` fails with an `ensurepip` error, run `apt-get install -y python3.11-venv` and try again.
 
 ## 3. Download the data and reward functions
 
@@ -73,12 +75,45 @@ There is one training run per configuration. B/C results describe these trained 
 
 **Resume an interrupted suite** by repeating the launch command from step 4 with the same options and output directory. The launcher skips completed jobs and resumes interrupted training from the latest saved checkpoint. Use a fresh directory if your old outputs came from the earlier BF16-weight implementation.
 
-**Run only B-64 with existing teachers** by replacing the two paths below with your Qwen-compatible teacher directories or Hugging Face model IDs. Omit `--only B-64` to run all nine students with those teachers.
+**Run only B-64 with the published teachers** (see step 6). Omit `--only B-64` to run all nine students. You can also pass local teacher directories or other Qwen-compatible Hugging Face model IDs.
 
 ```bash
 python suite.py --gpus 8 --output outputs-one-job --only B-64 \
-  --accuracy-teacher /path/to/accuracy-teacher \
-  --format-teacher /path/to/format-teacher
+  --accuracy-teacher oldpilluwu/mopd-teacher-accuracy \
+  --format-teacher oldpilluwu/mopd-teacher-format
 ```
+
+## 6. Save the models to Hugging Face
+
+The trained models from this suite are public on Hugging Face at [huggingface.co/oldpilluwu](https://huggingface.co/oldpilluwu):
+
+| Job | Model ID |
+|---|---|
+| Accuracy teacher | `oldpilluwu/mopd-teacher-accuracy` |
+| Format teacher | `oldpilluwu/mopd-teacher-format` |
+| Students | `oldpilluwu/mopd-A-1024`, `mopd-B-64`, `mopd-B-256`, `mopd-B-1024`, `mopd-C-64`, `mopd-C-256`, `mopd-C-1024`, `mopd-D-1024`, `mopd-E-1024` |
+
+Load any of them by ID. No token is needed:
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+model = AutoModelForCausalLM.from_pretrained("oldpilluwu/mopd-B-64")
+tokenizer = AutoTokenizer.from_pretrained("oldpilluwu/mopd-B-64")
+```
+
+**To upload your own run**, create a token with write access at [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens). For a fine-grained token, tick *Write access to contents/settings of all repos under your personal namespace*. Then log in and upload each `model/` folder to its own repo. Answer `n` when asked to add the token to git credentials.
+
+```bash
+hf auth login
+HF_USER=your-hf-username
+for dir in outputs-fp32/*/model; do
+  job=$(basename "$(dirname "$dir")")
+  hf upload "$HF_USER/mopd-$job" "$dir" . --repo-type model
+done
+```
+
+This uploads about 70 GB, so run it in tmux. If it stops, run the loop again and finished files are skipped. Repos are public; add `--private` to the `hf upload` line to keep new repos private. The `checkpoint-*` folders are only for resuming training and are not uploaded.
+
+## Credits
 
 The suite reuses [TRL](https://github.com/huggingface/trl/tree/v0.29.1) for training, [ToolRL](https://github.com/qiancheng0/ToolRL/tree/8cee13ec0ca72f0461da372a93a6fd8140dbb840) for data and rewards, and [logit-fusion](https://github.com/oldpilluwu/logit-fusion/blob/c0019bfcfaeecae946d8d292c6b7a2a22d95a55c/verl/verl/utils/logit_fusion.py) for teacher mixing and the sparse loss.
