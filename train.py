@@ -12,7 +12,7 @@ from transformers.trainer_utils import get_last_checkpoint
 from trl import GRPOConfig
 
 from rlla import load_split, prompt_stream, reward_functions
-from suite import ADVANTAGE_CLIP, CELLS, REVERSE_KL_ARMS, TEACHERS
+from suite import ADVANTAGE_CLIP, MATCHED_CELLS, REVERSE_KL_ARMS, STUDENT_CELLS, TEACHERS
 from trainer import DistillTrainer
 from tracking import enabled, log_results, start_run
 
@@ -61,7 +61,7 @@ def evaluate(model, tokenizer, dataset, rewards, state, chunk_size, max_new_toke
 
 def main():
     parser = argparse.ArgumentParser(description="Train a single RLLA teacher or distillation cell.")
-    parser.add_argument("--arm", choices=[*CELLS, *TEACHERS], required=True)
+    parser.add_argument("--arm", choices=[*STUDENT_CELLS, *TEACHERS], required=True)
     parser.add_argument("--batch", type=int, required=True, help="global answers per optimizer update")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--toolrl", type=Path, default=Path(".cache/ToolRL"))
@@ -80,15 +80,20 @@ def main():
         parser.error("batch sizes, generation length, and budget must be positive")
     if args.batch % 8 or args.batch % width or args.prompt_budget * 8 % args.batch:
         parser.error("batch must fit whole groups and microbatches, and divide the rollout budget")
-    if args.arm in CELLS and not (args.accuracy_teacher and args.format_teacher):
+    if args.arm in STUDENT_CELLS and not (args.accuracy_teacher and args.format_teacher):
         parser.error("both teacher checkpoints are required for a student job")
     output = args.output
     steps = args.prompt_budget * 8 // args.batch
     manifest = {**vars(args), "output": str(output.resolve()), "toolrl": str(args.toolrl.resolve()),
                 "world_size": state.num_processes, "optimizer_steps": steps,
                 "trainable_parameter_dtype": "float32", "loss_reduction": "mean_tokens_then_mean_answers",
-                "distillation_coefficient": 1.0 if args.arm in CELLS else 0.0,
+                "distillation_coefficient": 1.0 if args.arm in STUDENT_CELLS else 0.0,
                 "advantage_clip": ADVANTAGE_CLIP if args.arm in REVERSE_KL_ARMS else None}
+    if args.arm in MATCHED_CELLS:
+        manifest.update(loss_reduction="sum_tokens_then_mean_answers", distillation_top_k=16,
+                        teacher_policy="pooled" if args.arm == "smopd" else "one_per_answer",
+                        teacher_weights=[0.5, 0.5], anchor_reward_weights=[0.5, 0.5],
+                        rollouts_per_prompt=8, learning_rate=1e-6, rollout_temperature=1.0)
     if state.is_main_process:
         output.mkdir(parents=True, exist_ok=True)
         config_path = output / "run.json"
@@ -107,7 +112,7 @@ def main():
     backfill = completed and not (output / "wandb-run-id.txt").exists()
     if state.is_main_process and enabled():
         context = start_run(output, output.name, output.resolve().parent.name,
-                            "student" if args.arm in CELLS else "teacher", manifest)
+                            "student" if args.arm in STUDENT_CELLS else "teacher", manifest)
     with context as run:
         if completed:
             if run is not None:
@@ -136,7 +141,7 @@ def train_job(args, state, width, steps, run):
     # AdamW updates these parameters directly. In bf16 many 1e-6 updates round to zero.
     student = AutoModelForCausalLM.from_pretrained(args.student, dtype=torch.float32)
     teachers = []
-    if args.arm in CELLS:
+    if args.arm in STUDENT_CELLS:
         for path in [args.accuracy_teacher, args.format_teacher]:
             if AutoTokenizer.from_pretrained(path).get_vocab() != tokenizer.get_vocab():
                 raise ValueError(f"Teacher token IDs differ from student token IDs: {path}")
@@ -171,6 +176,8 @@ def train_job(args, state, width, steps, run):
                        rewards, state, args.generation_chunk, args.max_new_tokens)
     if state.is_main_process:
         history = trainer.state.log_history
+        if args.arm in MATCHED_CELLS:
+            metrics["rlla_mean"] = metrics["accuracy_reward"] + metrics["format_pass_rate"]
         metrics.update(arm=args.arm, answers_per_update=args.batch, prompts=args.prompt_budget,
                        optimizer_steps=trainer.state.global_step,
                        teacher_scored_tokens=int(sum(row.get("teacher_scored_tokens", 0) for row in history)),

@@ -30,6 +30,8 @@ def log_results(run, output, metrics):
     summary = {f"eval/{key}": metrics[key] for key in
                ("accuracy_reward", "format_pass_rate", "held_out_prompts")}
     summary.update({f"cost/{key}": metrics[key] for key in ("teacher_scored_tokens", "training_gpu_hours")})
+    if "rlla_mean" in metrics:
+        summary["eval/rlla_mean"] = metrics["rlla_mean"]
     run.summary.update(summary)
     predictions = output / "eval_predictions.json"
     if predictions.exists():

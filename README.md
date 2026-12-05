@@ -1,6 +1,6 @@
 # Run the MOPD experiment on 8 H200s
 
-The main question is whether training with one randomly selected teacher per answer (B) matches training with both teachers (C) as the batch grows. One command trains the accuracy teacher, then the format teacher, then nine independent students. Each job uses all eight GPUs.
+For the new **SMOPD vs one teacher per answer** experiment, follow steps 1–3, log in with `wandb login`, then run the [matched experiment](#matched-experiment). Step 4 launches the original nine-student batch-size study.
 
 ## 1. Clone the project on the cluster
 
@@ -69,7 +69,7 @@ After **all nine students**, open the `suite-comparison` W&B run or these files 
 - `accuracy_reward.png` and `format_pass_rate.png` compare B and C at each batch size.
 - At batch 1,024, compare A with E for the effect of GDPO and C with D for the effect of top-16 pooling.
 
-There is one training run per configuration. B/C results describe these trained checkpoints. All arms use the same per-answer token average. D uses SMOPD’s pooled target with that shared reduction. [MOPD](https://arxiv.org/pdf/2606.30406) · [SMOPD](https://arxiv.org/pdf/2608.03092)
+There is one training run per configuration. B/C results describe these trained checkpoints. Arms A–E use the same per-answer token average. D uses SMOPD’s pooled target with that shared reduction. [MOPD](https://arxiv.org/pdf/2606.30406) · [SMOPD](https://arxiv.org/pdf/2608.03092)
 
 ### Resume or run one job
 
@@ -141,3 +141,43 @@ torchrun --standalone --nproc-per-node=2 benchmark_eval.py --published --output 
 Both use greedy Transformers generation with up to 1,024 new tokens and deterministic local scoring. W&B gets a separate run per checkpoint and benchmark with scores and a prediction table. Your existing `WANDB_PROJECT` and `WANDB_ENTITY` settings apply. Local scores and per-category answers are under `benchmark-results/<run>/benchmarks/{bfcl,api-bank}/`. Scores are percentages. Rerunning reuses completed categories. Add `--benchmarks bfcl` or `--benchmarks api-bank` to select one benchmark, or lower `--batch-size` if a GPU runs out of memory.
 
 If your training outputs are still on disk, use them directly with `torchrun --standalone --nproc-per-node=8 benchmark_eval.py --output outputs-fp32`. This evaluates every suite model saved under that directory and writes its benchmark results alongside it.
+
+## Matched experiment
+
+This reproduces SMOPD’s 1.5B tool-calling method and compares it with MOPD-style routing. Both students start from Qwen2.5-1.5B-Instruct, generate their own answers, and learn from the same frozen pair of teachers.
+
+From the activated environment on the GPU node, run:
+
+```bash
+python suite.py --experiment matched --gpus 8 --output outputs-matched
+```
+
+1. Train the accuracy teacher with 90% accuracy and 10% format reward. Train the format teacher with the weights reversed.
+2. Train **smopd-1024**. Both teachers score each answer. At each token the trainer pools the two sets of 16 candidates, keeps the 16 highest weighted entries, and normalizes their probabilities.
+3. Train **smopd-routed-1024**. For each answer a fair coin selects one teacher. Only that teacher scores the answer, supplying its normalized top 16 at each token. This uses MOPD’s routing idea with SMOPD’s forward KL and balanced GDPO anchor.
+4. Each job saves its checkpoint and 80 greedy RLLA predictions. After both students finish, the suite evaluates them on BFCL-v4 AST and strict API-Bank in parallel, one student per GPU. All scores use deterministic rule-based grading.
+
+To reuse your existing teachers and start directly with the students, use this launch command instead. Rerun the same command and output path to resume.
+
+```bash
+python suite.py --experiment matched --gpus 8 --output outputs-matched \
+  --accuracy-teacher outputs-fp32/teacher-accuracy/model \
+  --format-teacher outputs-fp32/teacher-format/model
+```
+
+| Setting | Value for both students |
+|---|---|
+| Optimizer updates | 150 |
+| Batch per update | 128 prompts × 8 answers = 1,024 answers |
+| Per GPU | 1 answer per training microbatch, 128 accumulation steps on 8 GPUs |
+| Training generation | Temperature 1.0, top-p 1.0, up to 1,024 new tokens |
+| Optimizer and precision | AdamW, constant learning rate 1e-6, FP32 trainable weights, BF16 compute |
+| Student objective | Equal-weight accuracy/format GDPO + forward KL with coefficient 1 |
+| KL reduction | Sum over valid tokens per answer, then average over answers (Eq. 7) |
+| Evaluation | One greedy answer per prompt, up to 1,024 new tokens |
+
+Pooling before the top-16 cutoff can keep different tokens from those kept by a single teacher. Even with many answers, the average routed target can therefore differ from the pooled target. The experiment measures how much that choice changes scores and teacher compute for these two checkpoints.
+
+Open `outputs-matched/matched-results.csv` or the **matched-comparison** run in W&B. Compare `rlla_mean` (accuracy reward plus format pass fraction), `bfcl/ast` (%), and `api-bank/exact_micro` (%). Then compare `teacher_scored_tokens` and `training_gpu_hours` for cost. The training runs log the token-summed distillation loss under `train/loss/distillation` and the per-token KL under `train/kl/pooled_forward`. Each benchmark run includes per-prompt predictions.
+
+For reference, the paper reports **2.740 RLLA**, **70.7% BFCL AST**, and **65.66% strict API-Bank** for the 1.5B SMOPD student. This reproduction uses TRL and Transformers on H200s. The authors used verl and H100s. Table 5 omits the RLLA training batch size and sampling temperature, so those two settings follow this project’s original suite. Each student runs once. [SMOPD, Eqs. 6–9 and Tables 1, 5 and 11](https://arxiv.org/html/2608.03092v1)

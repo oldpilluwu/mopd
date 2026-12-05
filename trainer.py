@@ -5,7 +5,7 @@ from trl import GRPOTrainer
 from trl.experimental.gkd import GKDTrainer
 from trl.trainer.utils import selective_log_softmax
 
-from suite import ADVANTAGE_CLIP, REVERSE_KL_ARMS
+from suite import ADVANTAGE_CLIP, MATCHED_CELLS, REVERSE_KL_ARMS
 from vendor.logit_fusion import TeacherFusion, forward_kl_topk_loss
 
 
@@ -24,6 +24,11 @@ def pooled_target(candidates, k=16):
     ids = ids.gather(-1, selected)
     # Repeated IDs contribute additively in the upstream cross-entropy loss.
     return ids, values.softmax(-1)
+
+
+def top_candidates(logits):
+    values, tokens = logits.topk(16)
+    return values - logits.logsumexp(dim=-1, keepdim=True), tokens
 
 
 class DistillTrainer(GRPOTrainer):
@@ -45,7 +50,7 @@ class DistillTrainer(GRPOTrainer):
 
     def _generate_and_score_completions(self, inputs):
         batch = super()._generate_and_score_completions(inputs)
-        if self.arm in (*REVERSE_KL_ARMS, "B"):
+        if self.arm in (*REVERSE_KL_ARMS, "B", "smopd-routed"):
             rng = torch.Generator().manual_seed(
                 317 + self.state.global_step * self.accelerator.num_processes + self.accelerator.process_index
             )
@@ -66,19 +71,26 @@ class DistillTrainer(GRPOTrainer):
         batch_size = len(ids)
         if routes is not None:
             target = None
+            sparse_ids = None
             for teacher_id, teacher in enumerate(self.teachers):
                 rows = torch.where(routes == teacher_id)[0]
                 if not len(rows):
                     continue
                 logits = completion_logits(teacher, ids[rows], mask[rows], length)
-                if self.arm in REVERSE_KL_ARMS:
+                if self.arm == "smopd-routed":
+                    scores, tokens = top_candidates(logits)
+                    value = scores.softmax(-1)
+                    if sparse_ids is None:
+                        sparse_ids = tokens.new_empty((batch_size, *tokens.shape[1:]))
+                    sparse_ids[rows] = tokens
+                elif self.arm in REVERSE_KL_ARMS:
                     value = selective_log_softmax(logits, answers[rows])
                 else:
                     value = logits
                 if target is None:
                     target = value.new_empty((batch_size, *value.shape[1:]))
                 target[rows] = value
-            return target
+            return (sparse_ids, target) if sparse_ids is not None else target
 
         if self.arm == "C":
             mixture = TeacherFusion("mixture")
@@ -103,8 +115,8 @@ class DistillTrainer(GRPOTrainer):
         candidates = []
         for teacher in self.teachers:
             logits = completion_logits(teacher, ids, mask, length)
-            values, tokens = logits.topk(16)
-            candidates.append((values - logits.logsumexp(dim=-1, keepdim=True), tokens))
+            candidates.append(top_candidates(logits))
+            del logits
         return pooled_target(candidates)
 
     def _compute_loss(self, model, inputs):
@@ -141,15 +153,18 @@ class DistillTrainer(GRPOTrainer):
             advantage = (-token_kl).clamp(-ADVANTAGE_CLIP, ADVANTAGE_CLIP)
             token_loss = -advantage * sampled
             metric = "kl/sampled_reverse"
-        elif self.arm == "D":
+        elif self.arm == "D" or self.arm in MATCHED_CELLS:
             tokens, mass = target
             selected = logits.gather(-1, tokens) - logits.logsumexp(-1, keepdim=True)
             token_loss, _ = forward_kl_topk_loss(selected, mass)
             # Entropy is defined over vocabulary IDs. Add weights of duplicate
-            # candidates before taking their log, while retaining the training CE.
+            # candidates before taking their log.
             same_id = tokens.unsqueeze(-1) == tokens.unsqueeze(-2)
             token_mass = (same_id * mass.unsqueeze(-2)).sum(-1)
-            token_kl = token_loss.detach() + torch.xlogy(mass, token_mass).sum(-1)
+            neg_entropy = torch.xlogy(mass, token_mass).sum(-1)
+            token_kl = token_loss.detach() + neg_entropy
+            if self.arm in MATCHED_CELLS:
+                token_loss = token_loss + neg_entropy
             metric = "kl/pooled_forward"
         else:
             token_loss = GKDTrainer.generalized_jsd_loss(
@@ -158,7 +173,9 @@ class DistillTrainer(GRPOTrainer):
             token_kl = token_loss.detach()
             metric = "kl/forward"
         lengths = mask.sum(-1).clamp_min(1)
-        per_answer = (token_loss * mask).sum(-1) / lengths
+        per_answer = (token_loss * mask).sum(-1)
+        if self.arm not in MATCHED_CELLS:
+            per_answer = per_answer / lengths
         distill_loss = per_answer.mean()
         # TRL already divides its anchor by the accumulation count. Log the unscaled
         # objective components so their magnitudes are comparable across batch sizes.

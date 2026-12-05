@@ -12,7 +12,7 @@ from urllib.request import urlopen
 
 from filelock import FileLock
 
-from suite import CELLS, TEACHERS
+from suite import STUDENT_CELLS, TEACHERS
 from vendor.bfcl_ast.ast_checker import ast_checker
 from vendor.bfcl_ast.enums import Language
 from vendor.bfcl_ast.prompt import format_function_docs
@@ -30,7 +30,7 @@ SIMPLE = ("simple_python", "simple_java", "simple_javascript")
 OTHER = ("multiple", "parallel", "parallel_multiple")
 LIVE = ("live_simple", "live_multiple", "live_parallel", "live_parallel_multiple")
 LEVEL_COUNTS = {"L1": 399, "L2": 67, "L3": 131}
-RUNS = [f"teacher-{t}" for t in TEACHERS] + [f"{a}-{b}" for a, sizes in CELLS.items() for b in sizes]
+RUNS = [f"teacher-{t}" for t in TEACHERS] + [f"{a}-{b}" for a, sizes in STUDENT_CELLS.items() for b in sizes]
 PUBLISHED_REVISIONS = {
     "teacher-accuracy": "4e18d56f655693b1b0d99787f58f45b3b9538337",
     "teacher-format": "a3c31dc6332a563187a405a9f832e9195889452b",
@@ -279,7 +279,9 @@ def main():
     prepare(args.cache, args.benchmarks)
     if args.prepare:
         return
-    saved = RUNS if args.published else [r for r in RUNS if (args.output / r / "model/config.json").is_file()]
+    saved = list(PUBLISHED_REVISIONS) if args.published else [
+        r for r in RUNS if (args.output / r / "model/config.json").is_file()
+    ]
     selected = args.runs or saved
     if not selected or set(selected) - set(saved):
         parser.error(f"Requested checkpoints are unavailable. Saved models under {args.output}: {saved}")
