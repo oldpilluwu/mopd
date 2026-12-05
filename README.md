@@ -1,6 +1,6 @@
 # Run the MOPD experiment on 8 H200s
 
-The main question is whether training with one randomly selected teacher per answer (B) matches training with both teachers (C) as the batch grows. One command trains the accuracy teacher, then the format teacher, then nine independent students. Each job uses all eight GPUs.
+The main question is whether training with one randomly selected teacher per answer (B) matches training with both teachers (C) as the batch grows. One command trains the accuracy teacher, then the format teacher, then twelve independent students. Each job uses all eight GPUs.
 
 ## 1. Clone the project on the cluster
 
@@ -45,7 +45,7 @@ python suite.py --list
 python suite.py --gpus 8 --output outputs-fp32
 ```
 
-The preview lists the **nine student jobs**. The last command launches both teachers first and then the students in the order below. W&B logs to the `mopd` project by default. You can set `WANDB_ENTITY` and `WANDB_PROJECT` before launch to use your team and project. For an offline allocation, set `WANDB_MODE=offline` and sync the runs later.
+The preview lists the **twelve student jobs**. The last command launches both teachers first and then the students in the order below. W&B logs to the `mopd` project by default. You can set `WANDB_ENTITY` and `WANDB_PROJECT` before launch to use your team and project. For an offline allocation, set `WANDB_MODE=offline` and sync the runs later.
 
 | Order | Job | Training signal | Answers per update | Optimizer steps per job |
 |---|---|---|---:|---:|
@@ -56,6 +56,7 @@ The preview lists the **nine student jobs**. The last command launches both teac
 | 7–9 | C | Both teachers, exact 50/50 mixture + GDPO | 64 / 256 / 1,024 | 2,400 / 600 / 150 |
 | 10 | D | Both teachers, pooled top-16 target + GDPO | 1,024 | 150 |
 | 11 | E | Same reverse-KL update as A, plus GDPO | 1,024 | 150 |
+| 12–14 | F | Both teachers, 50/50 logit fusion (LF) + GDPO | 64 / 256 / 1,024 | 2,400 / 600 / 150 |
 
 Each student starts from the original Qwen model and uses the same two frozen teachers. Each job samples **8 answers per prompt**, up to **1,024 new tokens per answer**, for **153,600 training answers**. Training uses AdamW at a constant **1e-6**, FP32 trainable weights and BF16 compute on H200s. The default training microbatch is one answer per GPU. Gradient accumulation reaches the global batch size in the table.
 
@@ -63,10 +64,11 @@ Each student starts from the original Qwen model and uses the same two frozen te
 
 After **each job**, open its W&B run for training curves, final accuracy reward, format pass rate and all 80 greedy test predictions. Locally, for example, `outputs-fp32/B-64/model/` holds that student and `outputs-fp32/B-64/metrics.json` holds its scores and compute usage.
 
-After **all nine students**, open the `suite-comparison` W&B run or these files in `outputs-fp32/`:
+After **all twelve students**, open the `suite-comparison` W&B run or these files in `outputs-fp32/`:
 
-- `results.csv` contains all nine student results.
+- `results.csv` contains all twelve student results.
 - `accuracy_reward.png` and `format_pass_rate.png` compare B and C at each batch size.
+- At each batch size, compare C with F for mixture (SMOPD-style) against logit fusion (LF).
 - At batch 1,024, compare A with E for the effect of GDPO and C with D for the effect of top-16 pooling.
 
 There is one training run per configuration. B/C results describe these trained checkpoints. All arms use the same per-answer token average. D uses SMOPD’s pooled target with that shared reduction. [MOPD](https://arxiv.org/pdf/2606.30406) · [SMOPD](https://arxiv.org/pdf/2608.03092)
@@ -75,7 +77,7 @@ There is one training run per configuration. B/C results describe these trained 
 
 **Resume an interrupted suite** by repeating the launch command from step 4 with the same options and output directory. The launcher skips completed jobs and resumes interrupted training from the latest saved checkpoint. Use a fresh directory if your old outputs came from the earlier BF16-weight implementation.
 
-**Run only B-64 with the published teachers** (see step 6). Omit `--only B-64` to run all nine students. You can also pass local teacher directories or other Qwen-compatible Hugging Face model IDs.
+**Run only B-64 with the published teachers** (see step 6). Omit `--only B-64` to run all twelve students. You can also pass local teacher directories or other Qwen-compatible Hugging Face model IDs.
 
 ```bash
 python suite.py --gpus 8 --output outputs-one-job --only B-64 \

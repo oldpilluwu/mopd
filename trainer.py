@@ -5,7 +5,7 @@ from trl import GRPOTrainer
 from trl.experimental.gkd import GKDTrainer
 from trl.trainer.utils import selective_log_softmax
 
-from suite import ADVANTAGE_CLIP, REVERSE_KL_ARMS
+from suite import ADVANTAGE_CLIP, FUSION_MODE, REVERSE_KL_ARMS
 from vendor.logit_fusion import TeacherFusion, forward_kl_topk_loss
 
 
@@ -27,11 +27,12 @@ def pooled_target(candidates, k=16):
 
 
 class DistillTrainer(GRPOTrainer):
-    def __init__(self, *args, arm, teachers, generation_chunk, **kwargs):
+    def __init__(self, *args, arm, teachers, generation_chunk, accuracy_weight=0.5, **kwargs):
         super().__init__(*args, **kwargs)
         self.arm = arm
         self.teachers = teachers
         self.generation_chunk = generation_chunk
+        self.teacher_weights = (accuracy_weight, 1 - accuracy_weight)
 
     def _generate_single_turn(self, prompt_ids, images, multimodal_fields):
         # Bound decoding KV-cache memory independently of the global GDPO group batch.
@@ -80,25 +81,30 @@ class DistillTrainer(GRPOTrainer):
                 target[rows] = value
             return target
 
-        if self.arm == "C":
-            mixture = TeacherFusion("mixture")
-            for teacher in self.teachers:
+        if self.arm in FUSION_MODE:
+            fusion = TeacherFusion(FUSION_MODE[self.arm])
+            for teacher, weight in zip(self.teachers, self.teacher_weights, strict=True):
                 logits = completion_logits(teacher, ids, mask, length)
-                mixture.add(logits, weight=0.5)
-            # q_mix - q_format = (q_accuracy - q_format) / 2. Compute the
-            # conditional variance of the per-token forward-KL *logit* gradient.
-            flat_mix = mixture.result().reshape(-1, logits.size(-1))
+                fusion.add(logits, weight=weight)
+            if self.arm == "F":
+                # Unnormalized log-scores; the forward KL applies the softmax.
+                return fusion.result()
+            # q_mix - q_format = w_accuracy * (q_accuracy - q_format). Compute the
+            # conditional variance of the per-token forward-KL *logit* gradient,
+            # w_accuracy * w_format * |q_accuracy - q_format|^2.
+            flat_mix = fusion.result().reshape(-1, logits.size(-1))
             flat_format = logits.reshape_as(flat_mix)
             parts = []
             for mix, fmt in zip(flat_mix.split(32), flat_format.split(32), strict=True):
                 parts.append((mix.exp() - fmt.softmax(-1)).square().sum(-1))
-            variance = torch.cat(parts).reshape_as(answers)
+            w_accuracy, w_format = self.teacher_weights
+            variance = torch.cat(parts).reshape_as(answers) * (w_format / w_accuracy)
             valid = mask[:, -length:]
             mean_variance = ((variance * valid).sum(-1) / valid.sum(-1).clamp_min(1)).mean()
             self._metrics["train"]["teachers/token_logit_routing_variance"].append(
                 self.accelerator.reduce(mean_variance, reduction="mean").item()
             )
-            return mixture.result()
+            return fusion.result()
 
         candidates = []
         for teacher in self.teachers:

@@ -12,8 +12,11 @@ CELLS = {
     "C": (64, 256, 1024),
     "D": (1024,),
     "E": (1024,),
+    "F": (64, 256, 1024),
 }
 REVERSE_KL_ARMS = ("A", "E")
+# How an arm combines both teachers: probability mixture, or logit fusion (product of experts).
+FUSION_MODE = {"C": "mixture", "F": "logit"}
 ADVANTAGE_CLIP = 5.0
 TEACHERS = ("accuracy", "format")
 ROOT = Path(__file__).resolve().parent

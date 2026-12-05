@@ -12,7 +12,7 @@ from transformers.trainer_utils import get_last_checkpoint
 from trl import GRPOConfig
 
 from rlla import load_split, prompt_stream, reward_functions
-from suite import ADVANTAGE_CLIP, CELLS, REVERSE_KL_ARMS, TEACHERS
+from suite import ADVANTAGE_CLIP, CELLS, FUSION_MODE, REVERSE_KL_ARMS, TEACHERS
 from trainer import DistillTrainer
 from tracking import enabled, log_results, start_run
 
@@ -72,6 +72,12 @@ def main():
     parser.add_argument("--microbatch", type=int, default=1)
     parser.add_argument("--generation-chunk", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=1024)
+    parser.add_argument("--accuracy-weight", type=float, default=0.5,
+                        help="arms C and F: weight of the accuracy teacher and reward (format gets the rest)")
+    parser.add_argument("--unseen-prompts", type=int, default=0,
+                        help="hold this many training prompts out of training and evaluate on them too")
+    parser.add_argument("--seed", type=int, default=42, help="training prompt order and sampling")
+    parser.add_argument("--no-checkpoints", action="store_true", help="save only the final model")
     args = parser.parse_args()
 
     state = PartialState()
@@ -82,6 +88,8 @@ def main():
         parser.error("batch must fit whole groups and microbatches, and divide the rollout budget")
     if args.arm in CELLS and not (args.accuracy_teacher and args.format_teacher):
         parser.error("both teacher checkpoints are required for a student job")
+    if not 0 < args.accuracy_weight < 1 or (args.accuracy_weight != 0.5 and args.arm not in FUSION_MODE):
+        parser.error("--accuracy-weight must be between 0 and 1 and applies only to arms C and F")
     output = args.output
     steps = args.prompt_budget * 8 // args.batch
     manifest = {**vars(args), "output": str(output.resolve()), "toolrl": str(args.toolrl.resolve()),
@@ -89,6 +97,10 @@ def main():
                 "trainable_parameter_dtype": "float32", "loss_reduction": "mean_tokens_then_mean_answers",
                 "distillation_coefficient": 1.0 if args.arm in CELLS else 0.0,
                 "advantage_clip": ADVANTAGE_CLIP if args.arm in REVERSE_KL_ARMS else None}
+    # Keep run.json unchanged at the defaults, so runs recorded before these options still resume.
+    for name in ("accuracy_weight", "unseen_prompts", "seed", "no_checkpoints"):
+        if manifest[name] == parser.get_default(name):
+            del manifest[name]
     if state.is_main_process:
         output.mkdir(parents=True, exist_ok=True)
         config_path = output / "run.json"
@@ -144,9 +156,10 @@ def train_job(args, state, width, steps, run):
             if teacher.config.vocab_size != student.config.vocab_size:
                 raise ValueError(f"Teacher output vocabulary differs from student: {path}")
             teachers.append(teacher.requires_grad_(False).eval().to(state.device))
-    weights = {"accuracy": [0.9, 0.1], "format": [0.1, 0.9]}.get(args.arm, [0.5, 0.5])
+    weights = {"accuracy": [0.9, 0.1], "format": [0.1, 0.9]}.get(
+        args.arm, [args.accuracy_weight, 1 - args.accuracy_weight])
     config = GRPOConfig(
-        output_dir=str(output), per_device_train_batch_size=args.microbatch,
+        output_dir=str(output), seed=args.seed, per_device_train_batch_size=args.microbatch,
         gradient_accumulation_steps=args.batch // width, num_generations=8, num_iterations=1,
         max_steps=steps, learning_rate=1e-6, lr_scheduler_type="constant", beta=0.0,
         multi_objective_aggregation="normalize_then_sum", reward_weights=weights,
@@ -155,20 +168,33 @@ def train_job(args, state, width, steps, run):
         bf16=bf16, use_cpu=state.device.type == "cpu", gradient_checkpointing=True,
         gradient_checkpointing_kwargs={"use_reentrant": False}, ddp_find_unused_parameters=False,
         shuffle_dataset=False, remove_unused_columns=False, logging_steps=1,
+        save_strategy="no" if args.no_checkpoints else "steps",
         save_steps=min(50, steps), save_total_limit=2, report_to="wandb" if enabled() else "none",
         run_name=output.name, log_completions=enabled() and os.getenv("MOPD_LOG_COMPLETIONS", "1") != "0",
         num_completions_to_print=0,
     )
-    dataset = prompt_stream(load_split(args.toolrl, "train"), args.prompt_budget)
+    train = load_split(args.toolrl, "train")
+    if args.unseen_prompts:
+        # Set the evaluation prompts aside before building the (possibly multi-epoch) training stream.
+        shuffled = prompt_stream(train, len(train))
+        cut = len(train) - args.unseen_prompts
+        train, unseen = shuffled.select(range(cut)), shuffled.select(range(cut, len(shuffled)))
+    dataset = prompt_stream(train, args.prompt_budget, args.seed)
     trainer = DistillTrainer(model=student, processing_class=tokenizer, args=config, train_dataset=dataset,
                              reward_funcs=rewards, teachers=teachers, arm=args.arm,
-                             generation_chunk=args.generation_chunk)
+                             generation_chunk=args.generation_chunk, accuracy_weight=args.accuracy_weight)
     trainer.train(resume_from_checkpoint=get_last_checkpoint(str(output)))
     trainer.save_model(str(output / "model"))
     state.wait_for_everyone()
     test = load_split(args.toolrl, "test")
     metrics, rows = evaluate(trainer.accelerator.unwrap_model(trainer.model_wrapped), tokenizer, test,
                        rewards, state, args.generation_chunk, args.max_new_tokens)
+    if args.unseen_prompts:
+        extra, extra_rows = evaluate(trainer.accelerator.unwrap_model(trainer.model_wrapped), tokenizer, unseen,
+                                     rewards, state, args.generation_chunk, args.max_new_tokens)
+        metrics.update({f"unseen_{key}": value for key, value in extra.items()})
+        if state.is_main_process:
+            write_json(output / "unseen_predictions.json", extra_rows)
     if state.is_main_process:
         history = trainer.state.log_history
         metrics.update(arm=args.arm, answers_per_update=args.batch, prompts=args.prompt_budget,

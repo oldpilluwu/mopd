@@ -14,10 +14,10 @@ def load_split(root, split):
     return Dataset.from_parquet(str(path), columns=["prompt", "reward_model"])
 
 
-def prompt_stream(dataset, count):
+def prompt_stream(dataset, count, seed=42):
     # Build the prompt order before grouping so all batch sizes cross epoch boundaries identically.
     order = []
-    rng = random.Random(42)
+    rng = random.Random(seed)
     while len(order) < count:
         order.extend(rng.sample(range(len(dataset)), len(dataset)))
     return dataset.select(order[:count])
