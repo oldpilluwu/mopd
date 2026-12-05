@@ -117,3 +117,27 @@ This uploads about 70 GB, so run it in tmux. If it stops, run the loop again and
 ## Credits
 
 The suite reuses [TRL](https://github.com/huggingface/trl/tree/v0.29.1) for training, [ToolRL](https://github.com/qiancheng0/ToolRL/tree/8cee13ec0ca72f0461da372a93a6fd8140dbb840) for data and rewards, and [logit-fusion](https://github.com/oldpilluwu/logit-fusion/blob/c0019bfcfaeecae946d8d292c6b7a2a22d95a55c/verl/verl/utils/logit_fusion.py) for teacher mixing and the sparse loss.
+
+## 7. Evaluate on BFCL and API-Bank
+
+From the project directory on the GPU node, run the published models from step 6 directly. The first command after activation downloads and verifies the benchmark data. The launcher then downloads each selected checkpoint into the Hugging Face cache and evaluates one model per GPU.
+
+```bash
+git pull --ff-only
+source .venv/bin/activate
+python benchmark_eval.py --prepare
+torchrun --standalone --nproc-per-node=8 benchmark_eval.py --published --output benchmark-results
+```
+
+To compare just MOPD-style A and SMOPD-style D using the published checkpoints:
+
+```bash
+torchrun --standalone --nproc-per-node=2 benchmark_eval.py --published --output benchmark-results --runs A-1024 D-1024
+```
+
+- **BFCL-v4 AST** covers 2,501 prompts. Read `bfcl/ast` for the mean of the non-live and live AST scores, plus separate scores for each category. This corresponds to SMOPD Table 1's BFCL column.
+- **API-Bank exact match** covers 399 level-1, 67 level-2 and 131 level-3 prompts. Read `api-bank/exact_micro` for the percentage of all 597 prompts with a matching tool name and full argument dictionary. Use **SMOPD Table 11** for the strict-score comparison. Table 1's API-Bank column includes semantic judging. [SMOPD evaluation protocol and tables](https://arxiv.org/pdf/2608.03092)
+
+Both use greedy Transformers generation with up to 1,024 new tokens and deterministic local scoring. W&B gets a separate run per checkpoint and benchmark with scores and a prediction table. Your existing `WANDB_PROJECT` and `WANDB_ENTITY` settings apply. Local scores and per-category answers are under `benchmark-results/<run>/benchmarks/{bfcl,api-bank}/`. Scores are percentages. Rerunning reuses completed categories. Add `--benchmarks bfcl` or `--benchmarks api-bank` to select one benchmark, or lower `--batch-size` if a GPU runs out of memory.
+
+If your training outputs are still on disk, use them directly with `torchrun --standalone --nproc-per-node=8 benchmark_eval.py --output outputs-fp32`. This evaluates every suite model saved under that directory and writes its benchmark results alongside it.
