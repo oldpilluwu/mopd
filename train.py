@@ -12,7 +12,7 @@ from transformers.trainer_utils import get_last_checkpoint
 from trl import GRPOConfig
 
 from rlla import load_split, prompt_stream, reward_functions
-from suite import ADVANTAGE_CLIP, MATCHED_CELLS, REVERSE_KL_ARMS, STUDENT_CELLS, TEACHERS
+from suite import ADVANTAGE_CLIP, MATCHED_CELLS, MATCHED_METHODS, REVERSE_KL_ARMS, STUDENT_CELLS, TEACHERS, matched_name
 from trainer import DistillTrainer
 from tracking import enabled, log_results, start_run
 
@@ -68,11 +68,14 @@ def main():
     parser.add_argument("--student", default="Qwen/Qwen2.5-1.5B-Instruct")
     parser.add_argument("--accuracy-teacher")
     parser.add_argument("--format-teacher")
+    parser.add_argument("--seed", type=int, help="paired training seed for a matched student")
     parser.add_argument("--prompt-budget", type=int, default=19200)
     parser.add_argument("--microbatch", type=int, default=1)
     parser.add_argument("--generation-chunk", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     args = parser.parse_args()
+    if args.seed is not None and (args.arm not in MATCHED_CELLS or not 0 <= args.seed < 2**32):
+        parser.error("--seed requires a matched arm and an unsigned 32-bit seed")
 
     state = PartialState()
     width = state.num_processes * args.microbatch
@@ -94,6 +97,14 @@ def main():
                         teacher_policy="pooled" if args.arm == "smopd" else "one_per_answer",
                         teacher_weights=[0.5, 0.5], anchor_reward_weights=[0.5, 0.5],
                         rollouts_per_prompt=8, learning_rate=1e-6, rollout_temperature=1.0)
+    run_name = output.name
+    group = output.resolve().parent.name
+    if args.seed is None:
+        del manifest["seed"]  # Keep manifests from the original single-run launcher resumable.
+    else:
+        run_name = matched_name(args.arm, args.batch, args.seed)
+        group = output.resolve().parents[1].name
+        manifest.update(experiment="matched", method=MATCHED_METHODS[args.arm])
     if state.is_main_process:
         output.mkdir(parents=True, exist_ok=True)
         config_path = output / "run.json"
@@ -111,7 +122,7 @@ def main():
     context = nullcontext(None)
     backfill = completed and not (output / "wandb-run-id.txt").exists()
     if state.is_main_process and enabled():
-        context = start_run(output, output.name, output.resolve().parent.name,
+        context = start_run(output, run_name, group,
                             "student" if args.arm in STUDENT_CELLS else "teacher", manifest)
     with context as run:
         if completed:
@@ -124,13 +135,13 @@ def main():
                 metrics = json.loads((output / "metrics.json").read_text())
                 log_results(run, output, metrics)
         else:
-            train_job(args, state, width, steps, run)
+            train_job(args, state, width, steps, run, run_name)
     if state.is_main_process and enabled():
         logged.touch()
     state.wait_for_everyone()
 
 
-def train_job(args, state, width, steps, run):
+def train_job(args, state, width, steps, run, run_name):
     output = args.output
     rewards = reward_functions(args.toolrl)
     tokenizer = AutoTokenizer.from_pretrained(args.student, padding_side="left")
@@ -161,10 +172,11 @@ def train_job(args, state, width, steps, run):
         gradient_checkpointing_kwargs={"use_reentrant": False}, ddp_find_unused_parameters=False,
         shuffle_dataset=False, remove_unused_columns=False, logging_steps=1,
         save_steps=min(50, steps), save_total_limit=2, report_to="wandb" if enabled() else "none",
-        run_name=output.name, log_completions=enabled() and os.getenv("MOPD_LOG_COMPLETIONS", "1") != "0",
+        run_name=run_name, log_completions=enabled() and os.getenv("MOPD_LOG_COMPLETIONS", "1") != "0",
         num_completions_to_print=0,
+        **({"seed": args.seed, "data_seed": args.seed} if args.seed is not None else {}),
     )
-    dataset = prompt_stream(load_split(args.toolrl, "train"), args.prompt_budget)
+    dataset = prompt_stream(load_split(args.toolrl, "train"), args.prompt_budget, config.seed)
     trainer = DistillTrainer(model=student, processing_class=tokenizer, args=config, train_dataset=dataset,
                              reward_funcs=rewards, teachers=teachers, arm=args.arm,
                              generation_chunk=args.generation_chunk)
@@ -178,6 +190,8 @@ def train_job(args, state, width, steps, run):
         history = trainer.state.log_history
         if args.arm in MATCHED_CELLS:
             metrics["rlla_mean"] = metrics["accuracy_reward"] + metrics["format_pass_rate"]
+        if args.seed is not None:
+            metrics["seed"] = args.seed
         metrics.update(arm=args.arm, answers_per_update=args.batch, prompts=args.prompt_budget,
                        optimizer_steps=trainer.state.global_step,
                        teacher_scored_tokens=int(sum(row.get("teacher_scored_tokens", 0) for row in history)),

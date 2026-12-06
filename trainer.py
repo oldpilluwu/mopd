@@ -52,7 +52,8 @@ class DistillTrainer(GRPOTrainer):
         batch = super()._generate_and_score_completions(inputs)
         if self.arm in (*REVERSE_KL_ARMS, "B", "smopd-routed"):
             rng = torch.Generator().manual_seed(
-                317 + self.state.global_step * self.accelerator.num_processes + self.accelerator.process_index
+                (317 + (self.args.seed - 42) * 1_000_003 + self.state.global_step * self.accelerator.num_processes
+                 + self.accelerator.process_index) % 2**32
             )
             batch["route"] = torch.randint(2, (len(inputs),), generator=rng).to(batch["prompt_ids"].device)
             format_fraction = self.accelerator.reduce(batch["route"].float().mean(), reduction="mean")

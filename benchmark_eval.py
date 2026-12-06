@@ -12,7 +12,7 @@ from urllib.request import urlopen
 
 from filelock import FileLock
 
-from suite import STUDENT_CELLS, TEACHERS
+from suite import STUDENT_CELLS, TEACHER_REVISIONS, TEACHERS, matched_name
 from vendor.bfcl_ast.ast_checker import ast_checker
 from vendor.bfcl_ast.enums import Language
 from vendor.bfcl_ast.prompt import format_function_docs
@@ -32,8 +32,7 @@ LIVE = ("live_simple", "live_multiple", "live_parallel", "live_parallel_multiple
 LEVEL_COUNTS = {"L1": 399, "L2": 67, "L3": 131}
 RUNS = [f"teacher-{t}" for t in TEACHERS] + [f"{a}-{b}" for a, sizes in STUDENT_CELLS.items() for b in sizes]
 PUBLISHED_REVISIONS = {
-    "teacher-accuracy": "4e18d56f655693b1b0d99787f58f45b3b9538337",
-    "teacher-format": "a3c31dc6332a563187a405a9f832e9195889452b",
+    **TEACHER_REVISIONS,
     "A-1024": "48c9813a56c4f5ab07bd2cfaa4d968fd79eb9a2c",
     "B-64": "11236d6d7ed88fbbac3406ab17b4e25ad57a2ee9",
     "B-256": "bf431254234977695287824accbb7ccf2b5c5103",
@@ -202,6 +201,8 @@ class Generator:
 def evaluate_run(args, name, device):
     from tracking import enabled, start_run
 
+    display_name = name
+    group = args.output.resolve().name
     if args.published:
         model_path = f"oldpilluwu/mopd-{name}"
         revision = PUBLISHED_REVISIONS[name]
@@ -213,6 +214,13 @@ def evaluate_run(args, name, device):
             p.name: [p.stat().st_size, p.stat().st_mtime_ns]
             for p in sorted(model_path.glob("*.safetensors"))
         })
+        config_file = model_path.parent / "run.json"
+        if config_file.exists():
+            training = json.loads(config_file.read_text())
+            if training.get("experiment") == "matched" and "seed" in training:
+                source.update({key: training[key] for key in ("arm", "seed", "method", "experiment")})
+                display_name = matched_name(training["arm"], training["batch"], training["seed"])
+                group = args.output.resolve().parent.name
     generator = None
     for bench in args.benchmarks:
         directory = args.output / name / "benchmarks" / bench
@@ -252,7 +260,9 @@ def evaluate_run(args, name, device):
             logged = directory / "wandb-logged.txt"
             if enabled() and not logged.exists():
                 import wandb
-                with start_run(directory, f"{name}-{bench}", args.output.resolve().name,
+                label = {"bfcl": "BFCL AST", "api-bank": "API-Bank exact"}[bench]
+                run_name = f"{display_name} | {label}" if "seed" in source else f"{name}-{bench}"
+                with start_run(directory, run_name, group,
                                "benchmark", manifest) as run:
                     table = wandb.Table(columns=["category", "id", "question", "reference", "answer", "correct"])
                     for category, rows in categories.items():

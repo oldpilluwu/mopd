@@ -1,6 +1,6 @@
 # Run the MOPD experiment on 8 H200s
 
-For the new **SMOPD vs one teacher per answer** experiment, follow steps 1–3, log in with `wandb login`, then run the [matched experiment](#matched-experiment). Step 4 launches the original nine-student batch-size study.
+For **three seeds with the uploaded teachers**, follow steps 1–3 and then [launch the six students](#three-seeds-with-the-published-teachers). Step 4 launches the original nine-student batch-size study.
 
 ## 1. Clone the project on the cluster
 
@@ -145,6 +145,36 @@ If your training outputs are still on disk, use them directly with `torchrun --s
 ## Matched experiment
 
 This reproduces SMOPD’s 1.5B tool-calling method and compares it with MOPD-style routing. Both students start from Qwen2.5-1.5B-Instruct, generate their own answers, and learn from the same frozen pair of teachers.
+
+### Three seeds with the published teachers
+
+On a fresh 8-H200 instance, complete steps 1–3 above on a volume with room for six students and their optimizer checkpoints. Open a persistent terminal session so the run survives closing JupyterLab:
+
+```bash
+tmux new -s matched
+```
+
+Inside tmux, from the project directory, run:
+
+```bash
+source .venv/bin/activate
+export WANDB_BASE_URL=https://api.forge.coreweave.com
+export WANDB_PROJECT=mopd
+export WANDB_ENTITY=fawwazamin29-university-of-dhaka
+export WANDB_RUN_GROUP=rlla-qwen2.5-1.5b-matched-3seeds
+wandb login --host "$WANDB_BASE_URL"
+
+python suite.py --experiment matched --gpus 8 --published-teachers \
+  --seeds 42 43 44 --output rlla-qwen2.5-1.5b-matched-3seeds
+```
+
+The entity above comes from the W&B project example. If your existing `mopd` project is owned by a different team on Forge, use that team's entity. `--published-teachers` downloads the pinned [accuracy teacher](https://huggingface.co/oldpilluwu/mopd-teacher-accuracy) and [format teacher](https://huggingface.co/oldpilluwu/mopd-teacher-format) once and reuses them for all six students.
+
+For **each seed**, the pooled student trains first on all eight GPUs, followed by the routed student on all eight. Both get the same prompt order for their seed. The suite then evaluates the pair on BFCL and API-Bank before advancing to the next seed. Each student also saves its 80 greedy RLLA predictions. To detach, press **Ctrl+B**, then **D**. Reattach with `tmux attach -t matched`. If the process stops, repeat the launch command with the same output directory to resume.
+
+In W&B, open the group `rlla-qwen2.5-1.5b-matched-3seeds`. Training names look like `SMOPD pooled | 1024 answers | seed 42` and `MOPD-style routed | 1024 answers | seed 42`. Benchmark runs append `BFCL AST` or `API-Bank exact`. The final `Matched tool calling | 3 seeds | comparison` run includes a six-row results table and the mean and sample standard deviation for each method and their paired difference (routed minus pooled). The same tables are saved as `matched-results.csv` and `matched-summary.csv` in the output directory.
+
+### Single seed or fresh teachers
 
 From the activated environment on the GPU node, run:
 
