@@ -1,6 +1,7 @@
 """Launch one training job per cell, optionally preparing the two shared teachers."""
 
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -15,7 +16,10 @@ CELLS = {
 }
 MATCHED_CELLS = {"smopd": (1024,), "smopd-routed": (1024,)}
 MATCHED_METHODS = {"smopd": "SMOPD pooled", "smopd-routed": "MOPD-style routed"}
-STUDENT_CELLS = {**CELLS, **MATCHED_CELLS}
+EXACT_ARM = "exact-average"
+MATCHED_METHODS[EXACT_ARM] = "Exact average of teacher top-16"
+FOLLOWUP_CELLS = {**MATCHED_CELLS, EXACT_ARM: (1024,)}
+STUDENT_CELLS = {**CELLS, **FOLLOWUP_CELLS}
 REVERSE_KL_ARMS = ("A", "E")
 ADVANTAGE_CLIP = 5.0
 TEACHERS = ("accuracy", "format")
@@ -32,7 +36,7 @@ def matched_name(arm, batch, seed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=("original", "matched"), default="original")
+    parser.add_argument("--experiment", choices=("original", "matched", "followup"), default="original")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--only", help="one student cell, e.g. B-64")
     parser.add_argument("--gpus", type=int, default=8, help="GPUs on this node")
@@ -47,21 +51,30 @@ def main():
     parser.add_argument("--microbatch", type=int, default=1)
     parser.add_argument("--generation-chunk", type=int, default=8)
     args = parser.parse_args()
-    matched = args.experiment == "matched"
+    followup = args.experiment == "followup"
+    matched = args.experiment != "original"
+    if followup:
+        args.seeds = args.seeds or [42, 43, 44]
+        if args.only or args.accuracy_teacher or args.format_teacher:
+            parser.error("the follow-up reuses the matched runs and their published teachers")
+        args.published_teachers = True
     if args.seeds and (not matched or len(set(args.seeds)) != len(args.seeds)
                        or any(s < 0 or s >= 2**32 for s in args.seeds)):
         parser.error("--seeds requires the matched experiment and distinct unsigned 32-bit seeds")
     if args.published_teachers and (args.accuracy_teacher or args.format_teacher):
         parser.error("choose either --published-teachers or individual teacher paths")
-    cells = MATCHED_CELLS if matched else CELLS
+    cells = {"original": CELLS, "matched": MATCHED_CELLS, "followup": {EXACT_ARM: (1024,)}}[args.experiment]
     if args.output is None:
-        args.output = Path("outputs-matched" if matched else "outputs")
+        defaults = {"original": "outputs", "matched": "outputs-matched", "followup": "rlla-qwen2.5-1.5b-matched-3seeds"}
+        args.output = Path(defaults[args.experiment])
     jobs = {f"{arm}-{size}": (arm, size) for arm, sizes in cells.items() for size in sizes}
     if args.only:
         if args.only not in jobs:
             parser.error(f"unknown cell {args.only}")
         jobs = {args.only: jobs[args.only]}
     if args.list:
+        if followup:
+            print("Frozen gradient comparison | 50/50 and 80/20")
         for seed in args.seeds or [None]:
             for name, (arm, batch) in jobs.items():
                 print(matched_name(arm, batch, seed) if seed is not None else name)
@@ -86,6 +99,25 @@ def main():
         subprocess.run(command, check=True)
 
     teachers = []
+    if followup:
+        frozen = args.output / f"seed-{args.seeds[0]}" / "smopd-1024" / "model"
+        if not (frozen / "config.json").is_file():
+            parser.error(f"missing frozen student checkpoint: {frozen}")
+        for seed in args.seeds:
+            for arm in MATCHED_CELLS:
+                saved = args.output / f"seed-{seed}" / f"{arm}-1024"
+                for file in ("run.json", "metrics.json", "benchmarks/bfcl/metrics.json", "benchmarks/api-bank/metrics.json"):
+                    if not (saved / file).is_file():
+                        parser.error(f"missing completed matched result: {saved / file}")
+                run = json.loads((saved / "run.json").read_text())
+                expected = dict(seed=seed, arm=arm, student=args.student, batch=1024, world_size=args.gpus,
+                                microbatch=args.microbatch, generation_chunk=args.generation_chunk,
+                                prompt_budget=args.prompt_budget, max_new_tokens=1024)
+                if any(run.get(k) != v for k, v in expected.items()):
+                    parser.error(f"launcher settings differ from {saved / 'run.json'}")
+                for profile in TEACHERS:
+                    if Path(run[f"{profile}_teacher"]).name != TEACHER_REVISIONS[f"teacher-{profile}"]:
+                        parser.error(f"{saved} did not use the pinned {profile} teacher")
     for profile in TEACHERS:
         checkpoint = getattr(args, f"{profile}_teacher")
         if args.published_teachers:
@@ -96,6 +128,12 @@ def main():
             launch(profile, 1024, args.output / f"teacher-{profile}")
             checkpoint = str(args.output.resolve() / f"teacher-{profile}" / "model")
         teachers.extend([f"--{profile}-teacher", checkpoint])
+    if followup:
+        distributed = (["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={args.gpus}"]
+                       if args.gpus > 1 else [])
+        subprocess.run([sys.executable, *distributed, str(ROOT / "gradient_probe.py"), "--student", str(frozen),
+                        "--toolrl", str(args.toolrl), "--output", str(args.output / "followup" / "gradient"),
+                        *teachers], check=True)
     for seed in args.seeds or [None]:
         directory = args.output if seed is None else args.output / f"seed-{seed}"
         seed_option = [] if seed is None else ["--seed", str(seed)]

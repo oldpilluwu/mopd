@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+from math import sqrt
 from pathlib import Path
 from statistics import mean, stdev
 
@@ -10,7 +11,7 @@ import matplotlib
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
-from suite import CELLS, MATCHED_CELLS, MATCHED_METHODS
+from suite import CELLS, EXACT_ARM, FOLLOWUP_CELLS, MATCHED_CELLS, MATCHED_METHODS
 from tracking import enabled, start_run
 import wandb
 
@@ -18,12 +19,12 @@ import wandb
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--experiment", choices=("original", "matched"), default="original")
+    parser.add_argument("--experiment", choices=("original", "matched", "followup"), default="original")
     parser.add_argument("--seeds", type=int, nargs="+")
     args = parser.parse_args()
     root = args.output
-    if args.experiment == "matched":
-        matched_report(root, args.seeds)
+    if args.experiment != "original":
+        matched_report(root, args.seeds, followup=args.experiment == "followup")
         return
     rows = [json.loads((root / f"{arm}-{batch}" / "metrics.json").read_text())
             for arm, sizes in CELLS.items() for batch in sizes]
@@ -55,8 +56,8 @@ def main():
             run.log_artifact(artifact)
 
 
-def matched_rows(root, seed):
-    for arm, (batch,) in MATCHED_CELLS.items():
+def matched_rows(root, seed, cells):
+    for arm, (batch,) in cells.items():
         directory = root / f"{arm}-{batch}"
         row = json.loads((directory / "metrics.json").read_text())
         for bench in ("bfcl", "api-bank"):
@@ -75,30 +76,49 @@ def write_table(path, rows):
     print(f"Comparison saved to {path}")
 
 
-def matched_report(root, seeds=None):
+def matched_report(root, seeds=None, followup=False):
+    cells = FOLLOWUP_CELLS if followup else MATCHED_CELLS
     rows = [row for seed in seeds or [None]
-            for row in matched_rows(root if seed is None else root / f"seed-{seed}", seed)]
-    path = root / "matched-results.csv"
+            for row in matched_rows(root if seed is None else root / f"seed-{seed}", seed, cells)]
+    destination = root / "followup" if followup else root
+    destination.mkdir(exist_ok=True)
+    path = destination / "matched-results.csv"
     write_table(path, rows)
     summary = []
     if seeds:
         for metric in ("accuracy_reward", "format_pass_rate", "rlla_mean", "bfcl/ast", "api-bank/exact_micro",
                        "teacher_scored_tokens", "training_gpu_hours"):
-            series = {MATCHED_METHODS[arm]: [r[metric] for r in rows if r["arm"] == arm] for arm in MATCHED_CELLS}
+            series = {MATCHED_METHODS[arm]: [r[metric] for r in rows if r["arm"] == arm] for arm in cells}
             pooled, routed = series[MATCHED_METHODS["smopd"]], series[MATCHED_METHODS["smopd-routed"]]
             series["Routed minus pooled (paired)"] = [b-a for a, b in zip(pooled, routed, strict=True)]
+            if followup:
+                exact = series[MATCHED_METHODS[EXACT_ARM]]
+                series["Routed minus exact (paired)"] = [r-e for r, e in zip(routed, exact, strict=True)]
+                series["Exact minus pooled (paired)"] = [e-p for e, p in zip(exact, pooled, strict=True)]
             for method, values in series.items():
                 summary.append(dict(method=method, metric=metric, seeds=len(values), mean=mean(values),
                                     sample_sd=stdev(values) if len(values) > 1 else None))
-        write_table(root / "matched-summary.csv", summary)
+        write_table(destination / "matched-summary.csv", summary)
+    primary = None
+    if followup and seeds and len(seeds) == 3:
+        paired = next(r for r in summary if r["metric"] == "bfcl/ast" and r["method"] == "Routed minus exact (paired)")
+        # Two-sided 90% Student t interval, three paired training seeds (df=2).
+        half_width = 2.91998558 * paired["sample_sd"] / sqrt(3)
+        low, high = paired["mean"] - half_width, paired["mean"] + half_width
+        primary = dict(metric="bfcl/ast", contrast=paired["method"], mean_pp=paired["mean"],
+                       ci90_low_pp=low, ci90_high_pp=high, equivalence_margin_pp=1.0,
+                       inside_margin=low > -1.0 and high < 1.0)
+        write_table(destination / "primary-bfcl.csv", [primary])
     for row in rows:
         name = row["arm"] if not seeds else f"{row['arm']} seed {row['seed']}"
         print(f"{name}: RLLA {row['rlla_mean']:.3f}, BFCL {row['bfcl/ast']:.2f}%, "
               f"API-Bank exact {row['api-bank/exact_micro']:.2f}%")
     if enabled():
-        directory = root / "matched-comparison"
+        directory = destination / "matched-comparison"
         directory.mkdir(exist_ok=True)
         name = f"Matched tool calling | {len(seeds)} seeds | comparison" if seeds else "matched-comparison"
+        if followup:
+            name = "Teacher routing | three-way benchmark comparison"
         with start_run(directory, name, root.resolve().name, "report", {"seeds": seeds} if seeds else {}) as run:
             columns = list(rows[0])
             table = wandb.Table(columns=columns, data=[[r[c] for c in columns] for r in rows])
@@ -109,7 +129,10 @@ def matched_report(root, seeds=None):
                 columns = list(summary[0])
                 run.log({"comparison/seed_summary": wandb.Table(columns=columns, data=[
                     [row[c] for c in columns] for row in summary])})
-                artifact.add_file(str(root / "matched-summary.csv"))
+                artifact.add_file(str(destination / "matched-summary.csv"))
+            if primary:
+                run.summary.update({f"primary/{k}": v for k, v in primary.items()})
+                artifact.add_file(str(destination / "primary-bfcl.csv"))
             run.log_artifact(artifact)
 
 

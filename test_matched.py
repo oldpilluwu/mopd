@@ -8,10 +8,31 @@ from unittest.mock import patch
 import torch
 from trl import GRPOTrainer
 
-from trainer import DistillTrainer
+from trainer import DistillTrainer, exact_target, top_candidates
+from gradient_probe import differences
 
 
 class MatchedExperimentTest(unittest.TestCase):
+    def test_gradient_differences_match_dense_kl_at_both_mixture_weights(self):
+        rng = torch.Generator().manual_seed(81)
+        student = torch.randn((3, 40), generator=rng, requires_grad=True)
+        teachers = [torch.randn((3, 40), generator=rng) for _ in range(2)]
+        candidates = [top_candidates(t) for t in teachers]
+        observed = differences(student, candidates)
+        full = [t.softmax(-1) for t in teachers]
+        top = [p * (p >= p.topk(16).values[:, -1:]) for p in full]
+        probability = [p / p.sum(-1, keepdim=True) for p in top]
+        # For the token-summed forward KL dL/dlogits = p_student - q_teacher.
+        torch.testing.assert_close(torch.autograd.grad(observed[0], student)[0], probability[1] - probability[0])
+        for i, weight in enumerate((0.5, 0.8), start=1):
+            exact = weight * probability[0] + (1-weight) * probability[1]
+            tokens, mass = exact_target(candidates, weight)
+            torch.testing.assert_close(torch.zeros_like(exact).scatter_add_(-1, tokens, mass), exact)
+            joined = torch.cat((weight * top[0], (1-weight) * top[1]), -1)
+            scores, ids = joined.topk(16)
+            pooled = torch.zeros_like(exact).scatter_add_(-1, ids % 40, scores / scores.sum(-1, keepdim=True))
+            torch.testing.assert_close(torch.autograd.grad(observed[i], student)[0], pooled - exact)
+
     def test_pooled_target_ranks_teacher_probabilities_before_merging_duplicates(self):
         trainer = SimpleNamespace(arm="smopd", teachers=[0, 1])
         ids = torch.zeros(1, 1, dtype=torch.long)
@@ -56,7 +77,7 @@ class MatchedExperimentTest(unittest.TestCase):
 
         inputs = dict(prompt_ids=torch.ones(2, 1), prompt_mask=torch.ones(2, 1),
                       completion_ids=torch.zeros(2, 3), completion_mask=torch.tensor([[1, 0, 0], [1, 1, 1]]))
-        for arm in ("smopd", "smopd-routed"):
+        for arm in ("smopd", "smopd-routed", "exact-average"):
             logits = torch.linspace(-1, 1, 40).reshape(2, 4, 5).requires_grad_()
             ids = torch.tensor([0, 0 if arm == "smopd" else 2, 4]).expand(2, 3, -1)
             mass = torch.tensor([0.2, 0.3, 0.5]).expand_as(ids)

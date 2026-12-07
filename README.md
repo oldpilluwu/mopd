@@ -2,6 +2,8 @@
 
 For **three seeds with the uploaded teachers**, follow steps 1–3 and then [launch the six students](#three-seeds-with-the-published-teachers). Step 4 launches the original nine-student batch-size study.
 
+If those six students have finished, use the [follow-up experiment on the existing pod](#follow-up-experiment-on-the-existing-pod).
+
 ## 1. Clone the project on the cluster
 
 Select the image `yottalabsai/pytorch:2.9.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04` on a single node with eight H200s. Open a Bash shell **inside the container**, go to the folder where you want the project, and run:
@@ -211,3 +213,37 @@ Pooling before the top-16 cutoff can keep different tokens from those kept by a 
 Open `outputs-matched/matched-results.csv` or the **matched-comparison** run in W&B. Compare `rlla_mean` (accuracy reward plus format pass fraction), `bfcl/ast` (%), and `api-bank/exact_micro` (%). Then compare `teacher_scored_tokens` and `training_gpu_hours` for cost. The training runs log the token-summed distillation loss under `train/loss/distillation` and the per-token KL under `train/kl/pooled_forward`. Each benchmark run includes per-prompt predictions.
 
 For reference, the paper reports **2.740 RLLA**, **70.7% BFCL AST**, and **65.66% strict API-Bank** for the 1.5B SMOPD student. This reproduction uses TRL and Transformers on H200s. The authors used verl and H100s. Table 5 omits the RLLA training batch size and sampling temperature, so those two settings follow this project’s original suite. Each student runs once. [SMOPD, Eqs. 6–9 and Tables 1, 5 and 11](https://arxiv.org/html/2608.03092v1)
+## Follow-up experiment on the existing pod
+
+The question is whether sampling one teacher per answer recovers the update from the exact weighted average of the teachers’ individual top-16 distributions, and what changes when SMOPD applies its final top-16 cutoff.
+
+Open a new tmux session with `tmux new -s mopd-followup`. Inside it, run the following from the pod holding the completed matched runs. Keep the seed-42 pooled model, the six run manifests and the six students’ RLLA, BFCL and API-Bank metrics on disk. The command uses the existing Python environment, ToolRL checkout and cached published teachers.
+
+```bash
+cd /workspace/mopd
+git pull --ff-only
+source .venv/bin/activate
+export WANDB_BASE_URL=https://api.forge.coreweave.com
+export WANDB_ENTITY=fawwazamin29-university-of-dhaka
+export WANDB_PROJECT=mopd
+export WANDB_RUN_GROUP=rlla-qwen2.5-1.5b-routing-followup
+
+python suite.py --experiment followup --gpus 8 --seeds 42 43 44 \
+  --output rlla-qwen2.5-1.5b-matched-3seeds
+```
+
+Use the entity that owns your existing project. The output argument points to the **previous** run directory so the final comparison can reuse those six results. Detach with Ctrl+B then D. Reattach with `tmux attach -t mopd-followup`. Repeating the same launch resumes from completed prompt groups, saved training checkpoints and completed benchmark categories.
+
+**1. Frozen gradient comparison.** The seed-42 pooled checkpoint generates 8 sampled answers for each of 128 randomly selected RLLA training prompts. The checkpoint stays fixed. Both teachers score the same 1,024 answers once. The script saves token IDs, teacher top-16 scores and gradients per prompt. For each batch size (64, 256 and 1,024 answers), it samples whole prompt groups and repeats the routing draw 128 times. One coin selects a teacher for a whole answer. It tests both 50/50 and 80/20 accuracy/format weights using the same answers.
+
+The figure shows the root-mean-square difference between token-summed, answer-averaged distillation gradients. Each difference uses the same student and the same answers, so the shared GDPO term cancels. The probe differentiates through all student parameters in FP32 and uses one shared 2,048-dimensional signed hash projection to estimate gradient norms. It also plots the predicted routing error from the measured teacher-gradient differences. The prediction is that routed-to-exact error falls roughly by half when batch size quadruples. A persistent exact-to-pooled gap measures the effect of the cutoff at this checkpoint. The checkpoints’ final benchmark scores answer a separate question.
+
+**2. Three exact-average students.** Each teacher first normalizes its own top 16. The target averages those distributions 50/50, retaining up to 32 distinct tokens and adding the mass of duplicates. Each new student starts from the original Qwen2.5-1.5B-Instruct and trains for 150 steps with the same seed, prompt order, 1,024 answers per update, token-summed forward KL and balanced GDPO anchor as its earlier pair. Each seed runs the 80-prompt RLLA evaluation, BFCL AST and strict API-Bank. All eight GPUs train one student at a time. The external benchmark launcher uses one GPU for that seed’s new checkpoint.
+
+**3. Read the results.** Open `Teacher routing | frozen gradient comparison` and `Teacher routing | three-way benchmark comparison` in W&B. Local files under the previous run directory:
+
+- `followup/gradient/gradient-gaps.png`, `gradient-summary.csv` and `routing-draws.csv` (all three in the gradient folder).
+- `followup/matched-results.csv` contains all nine students. `followup/matched-summary.csv` gives per-method results and paired differences across seeds. Routed minus exact estimates the effect of routing. Exact minus pooled estimates the effect of the final cutoff.
+- `followup/primary-bfcl.csv` evaluates a practical margin chosen for this follow-up: ±1 BFCL AST percentage point for routed minus exact. With three seeds, the report uses a paired 90% t interval (2 degrees of freedom). Practical equivalence is supported only if the whole interval lies inside the margin. The interval describes variation across training seeds on this benchmark. A wide interval leaves the question open.
+
+The second model or task is a later replication after reviewing these results. The launch above runs the tool-calling study only.

@@ -5,7 +5,7 @@ from trl import GRPOTrainer
 from trl.experimental.gkd import GKDTrainer
 from trl.trainer.utils import selective_log_softmax
 
-from suite import ADVANTAGE_CLIP, MATCHED_CELLS, REVERSE_KL_ARMS
+from suite import ADVANTAGE_CLIP, EXACT_ARM, FOLLOWUP_CELLS, REVERSE_KL_ARMS
 from vendor.logit_fusion import TeacherFusion, forward_kl_topk_loss
 
 
@@ -29,6 +29,12 @@ def pooled_target(candidates, k=16):
 def top_candidates(logits):
     values, tokens = logits.topk(16)
     return values - logits.logsumexp(dim=-1, keepdim=True), tokens
+
+
+def exact_target(candidates, accuracy_weight=0.5):
+    (a, a_ids), (f, f_ids) = candidates
+    return (torch.cat((a_ids, f_ids), dim=-1),
+            torch.cat((accuracy_weight * a.softmax(-1), (1 - accuracy_weight) * f.softmax(-1)), dim=-1))
 
 
 class DistillTrainer(GRPOTrainer):
@@ -118,7 +124,7 @@ class DistillTrainer(GRPOTrainer):
             logits = completion_logits(teacher, ids, mask, length)
             candidates.append(top_candidates(logits))
             del logits
-        return pooled_target(candidates)
+        return exact_target(candidates) if self.arm == EXACT_ARM else pooled_target(candidates)
 
     def _compute_loss(self, model, inputs):
         if not self.teachers:
@@ -154,7 +160,7 @@ class DistillTrainer(GRPOTrainer):
             advantage = (-token_kl).clamp(-ADVANTAGE_CLIP, ADVANTAGE_CLIP)
             token_loss = -advantage * sampled
             metric = "kl/sampled_reverse"
-        elif self.arm == "D" or self.arm in MATCHED_CELLS:
+        elif self.arm == "D" or self.arm in FOLLOWUP_CELLS:
             tokens, mass = target
             selected = logits.gather(-1, tokens) - logits.logsumexp(-1, keepdim=True)
             token_loss, _ = forward_kl_topk_loss(selected, mass)
@@ -164,9 +170,9 @@ class DistillTrainer(GRPOTrainer):
             token_mass = (same_id * mass.unsqueeze(-2)).sum(-1)
             neg_entropy = torch.xlogy(mass, token_mass).sum(-1)
             token_kl = token_loss.detach() + neg_entropy
-            if self.arm in MATCHED_CELLS:
+            if self.arm in FOLLOWUP_CELLS:
                 token_loss = token_loss + neg_entropy
-            metric = "kl/pooled_forward"
+            metric = "kl/exact_average_forward" if self.arm == EXACT_ARM else "kl/pooled_forward"
         else:
             token_loss = GKDTrainer.generalized_jsd_loss(
                 logits, target, beta=0, reduction="none"
@@ -175,7 +181,7 @@ class DistillTrainer(GRPOTrainer):
             metric = "kl/forward"
         lengths = mask.sum(-1).clamp_min(1)
         per_answer = (token_loss * mask).sum(-1)
-        if self.arm not in MATCHED_CELLS:
+        if self.arm not in FOLLOWUP_CELLS:
             per_answer = per_answer / lengths
         distill_loss = per_answer.mean()
         # TRL already divides its anchor by the accumulation count. Log the unscaled

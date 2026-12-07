@@ -12,7 +12,7 @@ from transformers.trainer_utils import get_last_checkpoint
 from trl import GRPOConfig
 
 from rlla import load_split, prompt_stream, reward_functions
-from suite import ADVANTAGE_CLIP, MATCHED_CELLS, MATCHED_METHODS, REVERSE_KL_ARMS, STUDENT_CELLS, TEACHERS, matched_name
+from suite import ADVANTAGE_CLIP, EXACT_ARM, FOLLOWUP_CELLS, MATCHED_METHODS, REVERSE_KL_ARMS, STUDENT_CELLS, TEACHERS, matched_name
 from trainer import DistillTrainer
 from tracking import enabled, log_results, start_run
 
@@ -74,7 +74,7 @@ def main():
     parser.add_argument("--generation-chunk", type=int, default=8)
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     args = parser.parse_args()
-    if args.seed is not None and (args.arm not in MATCHED_CELLS or not 0 <= args.seed < 2**32):
+    if args.seed is not None and (args.arm not in FOLLOWUP_CELLS or not 0 <= args.seed < 2**32):
         parser.error("--seed requires a matched arm and an unsigned 32-bit seed")
 
     state = PartialState()
@@ -92,9 +92,10 @@ def main():
                 "trainable_parameter_dtype": "float32", "loss_reduction": "mean_tokens_then_mean_answers",
                 "distillation_coefficient": 1.0 if args.arm in STUDENT_CELLS else 0.0,
                 "advantage_clip": ADVANTAGE_CLIP if args.arm in REVERSE_KL_ARMS else None}
-    if args.arm in MATCHED_CELLS:
+    if args.arm in FOLLOWUP_CELLS:
         manifest.update(loss_reduction="sum_tokens_then_mean_answers", distillation_top_k=16,
-                        teacher_policy="pooled" if args.arm == "smopd" else "one_per_answer",
+                        teacher_policy={"smopd": "pooled", "smopd-routed": "one_per_answer",
+                                        EXACT_ARM: "exact_average_top16"}[args.arm],
                         teacher_weights=[0.5, 0.5], anchor_reward_weights=[0.5, 0.5],
                         rollouts_per_prompt=8, learning_rate=1e-6, rollout_temperature=1.0)
     run_name = output.name
@@ -188,7 +189,7 @@ def train_job(args, state, width, steps, run, run_name):
                        rewards, state, args.generation_chunk, args.max_new_tokens)
     if state.is_main_process:
         history = trainer.state.log_history
-        if args.arm in MATCHED_CELLS:
+        if args.arm in FOLLOWUP_CELLS:
             metrics["rlla_mean"] = metrics["accuracy_reward"] + metrics["format_pass_rate"]
         if args.seed is not None:
             metrics["seed"] = args.seed
