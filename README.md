@@ -1,5 +1,27 @@
 # Run the MOPD experiment on 8 H200s
 
+## D-style comparison on the existing pod
+
+Train the original D control and its one-teacher variant. **D** scores every answer with both frozen teachers and keeps the top 16 pooled entries at each token. **D-routed** flips a fair coin for each complete answer, then uses only the selected teacher's top 16 entries at each token. Both average the distillation loss over each answer's valid tokens and use the same GDPO reward and loss weight.
+
+In a terminal on the pod, run:
+
+```bash
+cd /workspace/mopd
+git pull --ff-only origin master
+bash run_d_style.sh --list
+tmux new-session -d -s d-style -c "$PWD" 'bash run_d_style.sh >> d-style.log 2>&1'
+tail -F d-style.log
+```
+
+The script uses the existing virtual environment, ToolRL data and pinned Hugging Face teachers. For each seed (42, 43, 44), all eight GPUs train D first, then D-routed. Each student starts from Qwen2.5-1.5B-Instruct and trains for 150 steps at a constant learning rate of 1e-6. Each step uses 128 prompts × 8 answers, with at most 1,024 new tokens per answer.
+
+Each student gets an 80-prompt RLLA evaluation. After each pair, the suite runs BFCL AST and strict API-Bank. Open W&B group `rlla-qwen2.5-1.5b-d-style-3seeds` for training curves, predictions and scores. The same local directory contains `matched-results.csv` (six students) and `matched-summary.csv` (paired differences, one teacher minus both). Top-16 selection happens after choosing the teacher(s), so the routed and pooled targets can differ even when averaged over many answers.
+
+Press Ctrl+C to leave the log viewer while training continues in tmux. If training stops, repeat the tmux launch command to resume. To run **only the new variant** across the three seeds, use `bash run_d_style.sh --only D-routed-1024` as the training command. Running the full suite later will reuse the finished routed runs.
+
+## Earlier experiments
+
 For **three seeds with the uploaded teachers**, follow steps 1–3 and then [launch the six students](#three-seeds-with-the-published-teachers). Step 4 launches the original nine-student batch-size study.
 
 If those six students have finished, use the [follow-up experiment on the existing pod](#follow-up-experiment-on-the-existing-pod).

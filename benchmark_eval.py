@@ -217,7 +217,7 @@ def evaluate_run(args, name, device):
         config_file = model_path.parent / "run.json"
         if config_file.exists():
             training = json.loads(config_file.read_text())
-            if training.get("experiment") == "matched" and "seed" in training:
+            if training.get("experiment") in ("matched", "d-style") and "seed" in training:
                 source.update({key: training[key] for key in ("arm", "seed", "method", "experiment")})
                 display_name = matched_name(training["arm"], training["batch"], training["seed"])
                 group = args.output.resolve().parent.name

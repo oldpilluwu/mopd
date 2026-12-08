@@ -5,8 +5,10 @@ from trl import GRPOTrainer
 from trl.experimental.gkd import GKDTrainer
 from trl.trainer.utils import selective_log_softmax
 
-from suite import ADVANTAGE_CLIP, EXACT_ARM, FOLLOWUP_CELLS, REVERSE_KL_ARMS
+from suite import ADVANTAGE_CLIP, D_STYLE_CELLS, EXACT_ARM, FOLLOWUP_CELLS, REVERSE_KL_ARMS
 from vendor.logit_fusion import TeacherFusion, forward_kl_topk_loss
+
+ROUTED_TOPK_ARMS = ("smopd-routed", "D-routed")
 
 
 def completion_logits(model, ids, mask, length):
@@ -56,7 +58,7 @@ class DistillTrainer(GRPOTrainer):
 
     def _generate_and_score_completions(self, inputs):
         batch = super()._generate_and_score_completions(inputs)
-        if self.arm in (*REVERSE_KL_ARMS, "B", "smopd-routed"):
+        if self.arm in (*REVERSE_KL_ARMS, "B", *ROUTED_TOPK_ARMS):
             rng = torch.Generator().manual_seed(
                 (317 + (self.args.seed - 42) * 1_000_003 + self.state.global_step * self.accelerator.num_processes
                  + self.accelerator.process_index) % 2**32
@@ -84,7 +86,7 @@ class DistillTrainer(GRPOTrainer):
                 if not len(rows):
                     continue
                 logits = completion_logits(teacher, ids[rows], mask[rows], length)
-                if self.arm == "smopd-routed":
+                if self.arm in ROUTED_TOPK_ARMS:
                     scores, tokens = top_candidates(logits)
                     value = scores.softmax(-1)
                     if sparse_ids is None:
@@ -160,7 +162,7 @@ class DistillTrainer(GRPOTrainer):
             advantage = (-token_kl).clamp(-ADVANTAGE_CLIP, ADVANTAGE_CLIP)
             token_loss = -advantage * sampled
             metric = "kl/sampled_reverse"
-        elif self.arm == "D" or self.arm in FOLLOWUP_CELLS:
+        elif self.arm in D_STYLE_CELLS or self.arm in FOLLOWUP_CELLS:
             tokens, mass = target
             selected = logits.gather(-1, tokens) - logits.logsumexp(-1, keepdim=True)
             token_loss, _ = forward_kl_topk_loss(selected, mass)
