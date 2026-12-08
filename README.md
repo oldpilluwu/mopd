@@ -247,3 +247,15 @@ The figure shows the root-mean-square difference between token-summed, answer-av
 - `followup/primary-bfcl.csv` evaluates a practical margin chosen for this follow-up: ±1 BFCL AST percentage point for routed minus exact. With three seeds, the report uses a paired 90% t interval (2 degrees of freedom). Practical equivalence is supported only if the whole interval lies inside the margin. The interval describes variation across training seeds on this benchmark. A wide interval leaves the question open.
 
 The second model or task is a later replication after reviewing these results. The launch above runs the tool-calling study only.
+
+### Separate normalization from the final cutoff
+
+On the pod containing the saved gradient probe, run the CPU analysis from the activated environment:
+
+```bash
+python target_analysis.py rlla-qwen2.5-1.5b-matched-3seeds/followup/gradient
+```
+
+It reads the original `prompt-*.pt` files, reuses the recorded 50/50 and 80/20 weights, and saves `target-analysis/summary.csv` and `per-answer.csv` inside the gradient directory. It also logs the tables to W&B when enabled. The downloaded follow-up summary archive omits the prompt shards.
+
+The analysis compares A (normalize each teacher separately and mix), B (mix the raw top-16 entries and normalize all 32 together), and C (keep the strongest 16 mixed entries and normalize). Total variation measures the fraction of probability moved between vocabulary tokens after combining duplicate IDs. A→B measures normalization and B→C measures the cutoff. These distances need not add to A→C. A positive `cutoff_minus_normalization_tv` means the cutoff moved more probability on average. The 95% bootstrap interval resamples whole prompts and the means weight each generated token equally. The report also records how often entries tied at the cutoff, where CPU and GPU top-16 selections can differ. These are changes to the teacher targets on the saved answers. Attributing benchmark scores to either step would require training B.
