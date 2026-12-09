@@ -11,7 +11,7 @@ import matplotlib
 matplotlib.use("Agg")
 from matplotlib import pyplot as plt
 
-from suite import CELLS, D_STYLE_CELLS, EXACT_ARM, FOLLOWUP_CELLS, MATCHED_CELLS, MATCHED_METHODS
+from suite import CELLS, D_STYLE_CELLS, EXACT_ARM, FOLLOWUP_CELLS, MATCHED_CELLS, MATCHED_METHODS, STUDENT_TOPK_CELLS
 from tracking import enabled, start_run
 import wandb
 
@@ -19,12 +19,12 @@ import wandb
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--experiment", choices=("original", "matched", "followup", "d-style"), default="original")
+    parser.add_argument("--experiment", choices=("original", "matched", "followup", "d-style", "reverse-topk"), default="original")
     parser.add_argument("--seeds", type=int, nargs="+")
     args = parser.parse_args()
     root = args.output
     if args.experiment != "original":
-        matched_report(root, args.seeds, followup=args.experiment == "followup", d_style=args.experiment == "d-style")
+        matched_report(root, args.seeds, experiment=args.experiment)
         return
     rows = [json.loads((root / f"{arm}-{batch}" / "metrics.json").read_text())
             for arm, sizes in CELLS.items() for batch in sizes]
@@ -76,8 +76,9 @@ def write_table(path, rows):
     print(f"Comparison saved to {path}")
 
 
-def matched_report(root, seeds=None, followup=False, d_style=False):
-    pair = D_STYLE_CELLS if d_style else MATCHED_CELLS
+def matched_report(root, seeds=None, experiment="matched"):
+    followup = experiment == "followup"
+    pair = {"d-style": D_STYLE_CELLS, "reverse-topk": STUDENT_TOPK_CELLS}.get(experiment, MATCHED_CELLS)
     cells = FOLLOWUP_CELLS if followup else pair
     rows = [row for seed in seeds or [None]
             for row in matched_rows(root if seed is None else root / f"seed-{seed}", seed, cells)]
@@ -91,7 +92,8 @@ def matched_report(root, seeds=None, followup=False, d_style=False):
                        "teacher_scored_tokens", "training_gpu_hours"):
             series = {MATCHED_METHODS[arm]: [r[metric] for r in rows if r["arm"] == arm] for arm in cells}
             pooled, routed = (series[MATCHED_METHODS[arm]] for arm in pair)
-            series["Routed minus pooled (paired)"] = [b-a for a, b in zip(pooled, routed, strict=True)]
+            contrast = "Routed minus mixture (paired)" if experiment == "reverse-topk" else "Routed minus pooled (paired)"
+            series[contrast] = [b-a for a, b in zip(pooled, routed, strict=True)]
             if followup:
                 exact = series[MATCHED_METHODS[EXACT_ARM]]
                 series["Routed minus exact (paired)"] = [r-e for r, e in zip(routed, exact, strict=True)]
@@ -120,8 +122,10 @@ def matched_report(root, seeds=None, followup=False, d_style=False):
         name = f"Matched tool calling | {len(seeds)} seeds | comparison" if seeds else "matched-comparison"
         if followup:
             name = "Teacher routing | three-way benchmark comparison"
-        if d_style:
+        if experiment == "d-style":
             name = "D-style | one vs both teachers | paired comparison"
+        if experiment == "reverse-topk":
+            name = "Reverse KL | student top-16 | paired comparison"
         with start_run(directory, name, root.resolve().name, "report", {"seeds": seeds} if seeds else {}) as run:
             columns = list(rows[0])
             table = wandb.Table(columns=columns, data=[[r[c] for c in columns] for r in rows])

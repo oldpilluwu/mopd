@@ -5,7 +5,7 @@ from trl import GRPOTrainer
 from trl.experimental.gkd import GKDTrainer
 from trl.trainer.utils import selective_log_softmax
 
-from suite import ADVANTAGE_CLIP, D_STYLE_CELLS, EXACT_ARM, FOLLOWUP_CELLS, REVERSE_KL_ARMS
+from suite import ADVANTAGE_CLIP, D_STYLE_CELLS, EXACT_ARM, FOLLOWUP_CELLS, REVERSE_KL_ARMS, STUDENT_TOPK_CELLS
 from vendor.logit_fusion import TeacherFusion, forward_kl_topk_loss
 
 ROUTED_TOPK_ARMS = ("smopd-routed", "D-routed")
@@ -58,7 +58,7 @@ class DistillTrainer(GRPOTrainer):
 
     def _generate_and_score_completions(self, inputs):
         batch = super()._generate_and_score_completions(inputs)
-        if self.arm in (*REVERSE_KL_ARMS, "B", *ROUTED_TOPK_ARMS):
+        if self.arm in (*REVERSE_KL_ARMS, "B", *ROUTED_TOPK_ARMS, "reverse-routed"):
             rng = torch.Generator().manual_seed(
                 (317 + (self.args.seed - 42) * 1_000_003 + self.state.global_step * self.accelerator.num_processes
                  + self.accelerator.process_index) % 2**32
@@ -75,7 +75,7 @@ class DistillTrainer(GRPOTrainer):
         return batch
 
     @torch.no_grad()
-    def _teacher_target(self, ids, mask, answers, routes):
+    def _teacher_target(self, ids, mask, answers, routes, student_tokens=None):
         length = answers.shape[1]
         batch_size = len(ids)
         if routes is not None:
@@ -86,7 +86,9 @@ class DistillTrainer(GRPOTrainer):
                 if not len(rows):
                     continue
                 logits = completion_logits(teacher, ids[rows], mask[rows], length)
-                if self.arm in ROUTED_TOPK_ARMS:
+                if student_tokens is not None:
+                    value = logits.gather(-1, student_tokens[rows]).log_softmax(-1)
+                elif self.arm in ROUTED_TOPK_ARMS:
                     scores, tokens = top_candidates(logits)
                     value = scores.softmax(-1)
                     if sparse_ids is None:
@@ -100,6 +102,14 @@ class DistillTrainer(GRPOTrainer):
                     target = value.new_empty((batch_size, *value.shape[1:]))
                 target[rows] = value
             return (sparse_ids, target) if sparse_ids is not None else target
+
+        if student_tokens is not None:
+            mixture = TeacherFusion("mixture")
+            for teacher in self.teachers:
+                logits = completion_logits(teacher, ids, mask, length)
+                mixture.add(logits.gather(-1, student_tokens), weight=0.5)
+                del logits
+            return mixture.result()
 
         if self.arm == "C":
             mixture = TeacherFusion("mixture")
@@ -139,7 +149,9 @@ class DistillTrainer(GRPOTrainer):
         mask = inputs["completion_mask"][:, :c_len]
         ids = torch.cat((inputs["prompt_ids"][:, -p_len:], answers), dim=1)
         attention = torch.cat((inputs["prompt_mask"][:, -p_len:], mask), dim=1)
-        target = self._teacher_target(ids, attention, answers, inputs.get("route"))
+        student_topk = self.arm in STUDENT_TOPK_CELLS
+        if not student_topk:
+            target = self._teacher_target(ids, attention, answers, inputs.get("route"))
         if self.arm == "A":
             logits = completion_logits(model, ids, attention, c_len)
             anchor = 0
@@ -148,7 +160,8 @@ class DistillTrainer(GRPOTrainer):
             # share a single student forward/backward, including in distributed training.
             captured = []
             def keep_logits(module, args, output):
-                captured.append(output.logits[:, :-1, :][:, -c_len:].float())
+                scores = output.logits[:, :-1, :][:, -c_len:]
+                captured.append(scores.topk(16) if student_topk else scores.float())
 
             trimmed = dict(inputs, prompt_ids=inputs["prompt_ids"][:, -p_len:],
                            prompt_mask=inputs["prompt_mask"][:, -p_len:],
@@ -156,7 +169,15 @@ class DistillTrainer(GRPOTrainer):
             with model.register_forward_hook(keep_logits):
                 anchor = super()._compute_loss(model, trimmed)
             logits, = captured
-        if self.arm in REVERSE_KL_ARMS:
+        if student_topk:
+            values, tokens = logits
+            log_student = values.float().log_softmax(-1)
+            routes = inputs["route"] if self.arm == "reverse-routed" else None
+            log_teacher = self._teacher_target(ids, attention, answers, routes, tokens)
+            token_loss = (log_student.exp() * (log_student - log_teacher)).sum(-1)
+            token_kl = token_loss.detach()
+            metric = "kl/student_top16_reverse"
+        elif self.arm in REVERSE_KL_ARMS:
             sampled = selective_log_softmax(logits, answers)
             token_kl = sampled.detach() - target
             advantage = (-token_kl).clamp(-ADVANTAGE_CLIP, ADVANTAGE_CLIP)

@@ -16,6 +16,7 @@ CELLS = {
 }
 MATCHED_CELLS = {"smopd": (1024,), "smopd-routed": (1024,)}
 D_STYLE_CELLS = {"D": (1024,), "D-routed": (1024,)}
+STUDENT_TOPK_CELLS = {"reverse-mixture": (1024,), "reverse-routed": (1024,)}
 EXACT_ARM = "exact-average"
 MATCHED_METHODS = {
     "smopd": "SMOPD pooled",
@@ -23,9 +24,11 @@ MATCHED_METHODS = {
     EXACT_ARM: "Exact average of teacher top-16",
     "D": "D-style SMOPD | both teachers",
     "D-routed": "D-style MOPD | one teacher per answer",
+    "reverse-mixture": "Reverse KL | student top-16 | both teachers",
+    "reverse-routed": "Reverse KL | student top-16 | one teacher per answer",
 }
 FOLLOWUP_CELLS = {**MATCHED_CELLS, EXACT_ARM: (1024,)}
-STUDENT_CELLS = {**CELLS, **FOLLOWUP_CELLS, **D_STYLE_CELLS}
+STUDENT_CELLS = {**CELLS, **FOLLOWUP_CELLS, **D_STYLE_CELLS, **STUDENT_TOPK_CELLS}
 REVERSE_KL_ARMS = ("A", "E")
 ADVANTAGE_CLIP = 5.0
 TEACHERS = ("accuracy", "format")
@@ -42,7 +45,7 @@ def matched_name(arm, batch, seed):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--experiment", choices=("original", "matched", "followup", "d-style"), default="original")
+    parser.add_argument("--experiment", choices=("original", "matched", "followup", "d-style", "reverse-topk"), default="original")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--only", help="one student cell, e.g. B-64")
     parser.add_argument("--gpus", type=int, default=8, help="GPUs on this node")
@@ -59,7 +62,7 @@ def main():
     args = parser.parse_args()
     followup = args.experiment == "followup"
     matched = args.experiment != "original"
-    if args.experiment == "d-style":
+    if args.experiment in ("d-style", "reverse-topk"):
         args.seeds = args.seeds or [42, 43, 44]
     if followup:
         args.seeds = args.seeds or [42, 43, 44]
@@ -72,10 +75,11 @@ def main():
     if args.published_teachers and (args.accuracy_teacher or args.format_teacher):
         parser.error("choose either --published-teachers or individual teacher paths")
     cells = {"original": CELLS, "matched": MATCHED_CELLS, "followup": {EXACT_ARM: (1024,)},
-             "d-style": D_STYLE_CELLS}[args.experiment]
+             "d-style": D_STYLE_CELLS, "reverse-topk": STUDENT_TOPK_CELLS}[args.experiment]
     if args.output is None:
         defaults = {"original": "outputs", "matched": "outputs-matched", "followup": "rlla-qwen2.5-1.5b-matched-3seeds",
-                    "d-style": "rlla-qwen2.5-1.5b-d-style-3seeds"}
+                    "d-style": "rlla-qwen2.5-1.5b-d-style-3seeds",
+                    "reverse-topk": "rlla-qwen2.5-1.5b-reverse-top16-3seeds"}
         args.output = Path(defaults[args.experiment])
     jobs = {f"{arm}-{size}": (arm, size) for arm, sizes in cells.items() for size in sizes}
     if args.only:
@@ -149,7 +153,7 @@ def main():
         seed_option = [] if seed is None else ["--seed", str(seed)]
         for name, (arm, batch) in jobs.items():
             launch(arm, batch, directory / name, [*teachers, *seed_option])
-        if matched and (not args.only or args.experiment == "d-style"):
+        if matched and (not args.only or args.experiment in ("d-style", "reverse-topk")):
             workers = min(args.gpus, len(jobs))
             distributed = (["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={workers}"]
                            if workers > 1 else [])

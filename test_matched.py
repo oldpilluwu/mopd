@@ -13,6 +13,57 @@ from gradient_probe import differences
 
 
 class MatchedExperimentTest(unittest.TestCase):
+    def test_reverse_kl_on_student_support(self):
+        rng = torch.Generator().manual_seed(7)
+        scores = torch.randn(3, 4, 32, generator=rng, requires_grad=True)
+        teachers = torch.randn(2, 3, 3, 32, generator=rng, requires_grad=True)
+        mask = torch.tensor([[1, 0, 0], [1, 1, 0], [1, 1, 1]])
+        inputs = dict(prompt_ids=torch.arange(3)[:, None], prompt_mask=torch.ones(3, 1, dtype=torch.long),
+                      completion_ids=torch.zeros_like(mask), completion_mask=mask)
+
+        class Student(torch.nn.Module):
+            def forward(self):
+                return SimpleNamespace(logits=scores)
+
+        def anchor(model, batch):
+            model()
+            return scores.new_tensor(0.25)
+
+        for routes in (None, torch.tensor([1, 0, 1]), torch.tensor([0, 0, 0])):
+            trainer = object.__new__(DistillTrainer)
+            trainer.arm = "reverse-mixture" if routes is None else "reverse-routed"
+            trainer.teachers = [0, 1]
+            trainer.current_gradient_accumulation_steps = 4
+            trainer._metrics = {"train": defaultdict(list)}
+            trainer.accelerator = SimpleNamespace(reduce=lambda x, reduction: x)
+            calls = []
+
+            def score(teacher, ids, attention, length):
+                rows = ids[:, 0]
+                calls.append((teacher, rows.tolist()))
+                return teachers[teacher, rows]
+
+            with patch("trainer.completion_logits", side_effect=score), patch.object(GRPOTrainer, "_compute_loss", side_effect=anchor):
+                actual = trainer._compute_loss(Student(), dict(inputs, route=routes))
+            # Independent full-vocabulary reference. Keep the same student-selected
+            # tokens and explicitly renormalize each distribution on that support.
+            student = scores[:, :-1]
+            support = student.detach() >= student.detach().sort(descending=True).values[..., 15:16]
+            p = student.softmax(-1) * support
+            p = p / p.sum(-1, keepdim=True)
+            q = teachers.detach().softmax(-1) * support
+            q = q / q.sum(-1, keepdim=True)
+            target = q.mean(0) if routes is None else q[routes, torch.arange(3)]
+            log_ratio = p.masked_fill(~support, 1).log() - target.masked_fill(~support, 1).log()
+            kl = (p * log_ratio).sum(-1)
+            expected = 0.25 + ((kl * mask).sum(-1) / mask.sum(-1)).mean() / 4
+            torch.testing.assert_close(actual, expected)
+            grad, teacher_grad = torch.autograd.grad(actual, (scores, teachers), allow_unused=True)
+            torch.testing.assert_close(grad, torch.autograd.grad(expected, scores)[0])
+            self.assertIsNone(teacher_grad)
+            expected_rows = [list(range(3)) if routes is None else torch.where(routes == i)[0].tolist() for i in (0, 1)]
+            self.assertEqual(calls, [(i, rows) for i, rows in enumerate(expected_rows) if rows])
+
     def test_gradient_differences_match_dense_kl_at_both_mixture_weights(self):
         rng = torch.Generator().manual_seed(81)
         student = torch.randn((3, 40), generator=rng, requires_grad=True)

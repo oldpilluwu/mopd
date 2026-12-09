@@ -1,5 +1,31 @@
 # Run the MOPD experiment on 8 H200s
 
+## Reverse KL with the student's top 16 tokens
+
+On a fresh eight-H200 pod using `yottalabsai/pytorch:2.9.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04`, open a Bash terminal and run:
+
+```bash
+cd /workspace
+git clone --branch master https://github.com/oldpilluwu/mopd.git
+cd mopd
+bash setup_pod.sh
+.venv/bin/wandb login --host https://api.forge.coreweave.com
+bash run_reverse_topk.sh --list
+```
+
+Start the experiment in the background and watch its log:
+
+```bash
+nohup bash run_reverse_topk.sh >> reverse-top16.log 2>&1 < /dev/null &
+tail -F reverse-top16.log
+```
+
+Ctrl+C closes the log viewer. The job continues while the pod is running. To resume an interrupted suite, repeat the background launch from this directory after the previous process has exited.
+
+For each seed (42, 43, 44), the suite trains **reverse-mixture** first and **reverse-routed** second. Both start from Qwen2.5-1.5B-Instruct and reuse the pinned accuracy and format teachers on Hugging Face. Each student selects its own 16 highest-scoring tokens per position. The student and each active teacher normalize their probabilities over those same tokens. The mixture arm averages the two teacher distributions 50/50. The routed arm picks one teacher per answer with equal probability. Both minimize reverse KL plus the GDPO anchor with weight 1, averaging over valid tokens per answer. Rollout generation uses the full vocabulary.
+
+Each run uses 150 optimizer steps, 128 prompts × 8 answers per step, a 1,024-new-token cap and a constant learning rate of 1e-6. Each checkpoint gets an 80-prompt RLLA evaluation. After each pair the suite evaluates BFCL AST and strict API-Bank. W&B logs to the `mopd` project under `rlla-qwen2.5-1.5b-reverse-top16-3seeds`. The local directory of the same name contains `matched-results.csv` and `matched-summary.csv`, including paired differences, teacher-scored tokens and training GPU-hours.
+
 ## D-style comparison on the existing pod
 
 Train the original D control and its one-teacher variant. **D** scores every answer with both frozen teachers and keeps the top 16 pooled entries at each token. **D-routed** flips a fair coin for each complete answer, then uses only the selected teacher's top 16 entries at each token. Both average the distillation loss over each answer's valid tokens and use the same GDPO reward and loss weight.
